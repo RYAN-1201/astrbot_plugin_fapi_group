@@ -4,6 +4,7 @@ from database import DatabaseError, validate_table_prefix
 from renderers import (
     mask_id,
     mask_name,
+    render_account,
     render_balance,
     render_group_rates,
     render_service_status,
@@ -22,6 +23,10 @@ class RendererTests(unittest.TestCase):
         self.assertIn("$12.50", text)
         self.assertIn("余额充足", text)
 
+    def test_account_shows_full_user_id(self):
+        text = render_account("张三", {"user_id": 1024, "username": "alice", "status": "active"})
+        self.assertIn("用户 ID：**1024**", text)
+
     def test_balance_private_mode(self):
         text = render_balance("张三", 1.5, show_exact=False, low_threshold=3)
         self.assertNotIn("$1.50", text)
@@ -35,6 +40,11 @@ class RendererTests(unittest.TestCase):
         self.assertIn("$2.50", text)
         self.assertIn("3,456", text)
         self.assertIn("gpt-test", text)
+
+    def test_usage_period_is_chinese(self):
+        text = render_usage("张三", {"period": "month"})
+        self.assertIn("统计周期：本月", text)
+        self.assertNotIn("统计周期：month", text)
 
     def test_subscriptions_items(self):
         text = render_subscriptions(
@@ -77,6 +87,27 @@ class RendererTests(unittest.TestCase):
         self.assertIn("总额度：$120.00", text)
         self.assertNotIn("{'id':", text)
 
+    def test_subscriptions_only_active_and_clean_html(self):
+        text = render_subscriptions(
+            "用户",
+            {
+                "items": [
+                    {
+                        "plan": {"name": "个人开发者<br />月卡", "total_limit_usd": 120},
+                        "status": "active",
+                        "total_limit_usd": 0,
+                        "used_usd": 25,
+                    },
+                    {"plan": {"name": "旧套餐"}, "status": "expired"},
+                ]
+            },
+        )
+        self.assertIn("个人开发者 月卡", text)
+        self.assertIn("$25.00 / $120.00", text)
+        self.assertIn("生效中", text)
+        self.assertNotIn("旧套餐", text)
+        self.assertNotIn("<br", text)
+
     def test_group_rates(self):
         text = render_group_rates(
             "用户",
@@ -92,33 +123,32 @@ class RendererTests(unittest.TestCase):
 
     def test_group_availability(self):
         text = render_service_status(
-            {
-                "group": {
-                    "12": {
-                        "group_id": 12,
-                        "group_name": "GPT--特惠组",
-                        "available_count": 1,
-                        "error_count": 0,
-                        "rate_limit_count": 0,
-                        "total_providers": 1,
+            [
+                {
+                    "id": 12,
+                    "name": "GPT--特惠组",
+                    "rate_multiplier": 0.05,
+                    "availability": {
+                        "success_count": 635,
+                        "total_count": 647,
+                        "availability_rate": 0.98145285935085,
                     },
-                    "33": {
-                        "group_id": 33,
-                        "group_name": "GPT--生图组",
-                        "available_count": 1,
-                        "error_count": 0,
-                        "rate_limit_count": 0,
-                        "total_providers": 2,
-                    },
-                }
-            }
+                },
+                {
+                    "id": 33,
+                    "name": "GPT--生图组",
+                    "rate_multiplier": 1,
+                    "availability": None,
+                },
+            ]
         )
-        self.assertIn("渠道状态", text)
+        self.assertIn("分组可用性", text)
         self.assertIn("GPT--特惠组", text)
-        self.assertIn("🟢 正常", text)
+        self.assertIn("×0.05", text)
+        self.assertIn("🟢 98.15%", text)
         self.assertIn("GPT--生图组", text)
-        self.assertIn("🟡 部分可用", text)
-        self.assertIn("1/2", text)
+        self.assertIn("⚪ 暂无探测", text)
+        self.assertIn("不是上游供应商数量", text)
 
 
 class DatabaseTests(unittest.TestCase):

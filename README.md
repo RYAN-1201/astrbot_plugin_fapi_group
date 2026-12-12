@@ -8,12 +8,12 @@
 - 群内余额查询，可选择精确余额或余额状态
 - 当前绑定用户的月度用量查询
 - 当前绑定用户的订阅查询
-- 当前用户分组倍率、平台公告和逐分组渠道可用性
+- 当前用户分组倍率、平台公告和模型广场逐分组探测可用率
 - QQ Markdown 菜单和交互按钮
 - 远程 MySQL 连接池和自动建表
 - 用户绑定镜像、群级偏好和查询日志持久化
 - 解绑操作按群和用户隔离，并在 MySQL 中保存 60 秒确认会话
-- 所有群聊账号信息自动脱敏
+- 群聊中账号名称自动脱敏，网站用户 ID 完整显示
 
 ## 安装
 
@@ -39,7 +39,7 @@ AstrBot/data/plugins/astrbot_plugin_fapi_group/
 - `mysql_database`：插件使用的数据库
 - `mysql_ssl`：云数据库要求 TLS 时开启
 
-启用用量、订阅、分组倍率、公告和渠道状态时，填写：
+启用用量、订阅、分组倍率和公告时，填写：
 
 - `admin_api_key`：F-API 管理员 API Key
 
@@ -127,7 +127,7 @@ GET /api/v1/admin/users/{user_id}/subscriptions
 GET /api/v1/admin/groups/all
 GET /api/v1/admin/groups/{group_id}/rate-multipliers
 GET /api/v1/admin/announcements
-GET /api/v1/admin/ops/provider-availability
+GET /api/v1/marketplace/models?include_capacity=false
 ```
 
 ## MySQL 数据职责

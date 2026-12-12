@@ -81,7 +81,7 @@
     "description": "管理员 API Key（仅用于用户只读查询）",
     "type": "string",
     "default": "",
-    "hint": "用于查询当前绑定用户的用量、订阅、公告、价格和整体服务状态"
+    "hint": "用于查询当前绑定用户的用量、订阅、公告和分组倍率；分组可用性读取模型广场公开探测结果"
   },
   "request_timeout": {
     "description": "接口超时时间（秒）",

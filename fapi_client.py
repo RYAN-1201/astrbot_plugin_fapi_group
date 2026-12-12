@@ -59,10 +59,14 @@ class FApiClient:
         path: str,
         *,
         admin: bool = False,
+        public: bool = False,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
     ) -> Any:
-        if admin:
+        if public:
+            headers = {"Accept-Language": "zh-CN"}
+            prefix = "/api/v1"
+        elif admin:
             if not self.admin_api_key:
                 raise FApiError("扩展查询功能尚未配置", "ADMIN_API_NOT_CONFIGURED")
             headers = {
@@ -233,5 +237,10 @@ class FApiClient:
         return result
 
     async def get_service_status(self) -> Any:
-        return await self._request("GET", "/ops/provider-availability", admin=True)
+        return await self._request(
+            "GET",
+            "/marketplace/models",
+            public=True,
+            params={"include_capacity": "false"},
+        )
 

@@ -183,9 +183,9 @@ class FApiGroupPlugin(Star):
                         self._custom_button("💵 分组倍率", "fapi_pricing"),
                         self._custom_button("📢 平台公告", "fapi_announcements"),
                     ),
-                    self._row(self._custom_button("🟢 渠道状态", "fapi_status")),
                 ]
             )
+        rows.append(self._row(self._custom_button("📡 分组可用性", "fapi_status")))
         rows.append(
             self._row(
                 self._custom_button("🔓 解除绑定", "fapi_unbind", "danger"),
@@ -352,7 +352,7 @@ class FApiGroupPlugin(Star):
             await self._log_action(event, "status", True)
         except (FApiError, DatabaseError) as exc:
             await self._log_action(event, "status", False, getattr(exc, "reason", type(exc).__name__))
-            text = f"# 🟢 渠道状态\n\n{self._friendly_error(exc)}"
+            text = f"# 📡 分组可用性\n\n{self._friendly_error(exc)}"
         return self._result(event, text, self._back_refresh_rows("fapi_status"))
 
     def _back_refresh_rows(self, refresh_action: str) -> list[Any]:
@@ -460,7 +460,7 @@ class FApiGroupPlugin(Star):
     @filter.command("状态", alias={"渠道状态", "服务状态", "status"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def status(self, event: AstrMessageEvent):
-        """查看平台整体服务状态。"""
+        """查看模型广场的逐分组可用性探测结果。"""
         yield await self._status_result(event)
 
     @filter.command("余额模式")
