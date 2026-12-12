@@ -137,13 +137,6 @@ class FApiGroupPlugin(Star):
     def _result(self, event: AstrMessageEvent, markdown: str, rows: list[Any] | None = None):
         chain: list[Any] = [Comp.Plain(markdown)]
         if rows and self._buttons_supported():
-            owner_id = self._sender_id(event)
-            for row in rows:
-                for button in getattr(row, "buttons", []) or []:
-                    action = getattr(button, "action", None)
-                    data = getattr(action, "data", None)
-                    if isinstance(data, dict):
-                        data["owner_id"] = owner_id
             chain.extend(rows)
         result = event.chain_result(chain)
         if self.enable_markdown and hasattr(result, "use_markdown"):
@@ -151,16 +144,7 @@ class FApiGroupPlugin(Star):
         return result
 
     def _button_belongs_to_sender(self, event: AstrMessageEvent) -> bool:
-        message_obj = getattr(event, "message_obj", None)
-        components = getattr(message_obj, "message", None) or []
-        for component in components:
-            if component.__class__.__name__ != "ButtonInteraction":
-                continue
-            data = getattr(component, "data", None)
-            if not isinstance(data, dict):
-                return True
-            owner_id = str(data.get("owner_id") or "")
-            return not owner_id or owner_id == self._sender_id(event)
+        """群菜单为共享菜单，按钮查询始终使用实际点击者的身份。"""
         return True
 
     def _menu_rows(self) -> list[Any]:
