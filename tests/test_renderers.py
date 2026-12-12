@@ -8,6 +8,10 @@ from renderers import (
     render_balance,
     render_announcements,
     render_group_rates,
+    render_checkin,
+    render_lottery,
+    render_points,
+    render_prize_pool,
     render_service_status,
     render_subscriptions,
     render_usage,
@@ -172,6 +176,53 @@ class RendererTests(unittest.TestCase):
         self.assertIn("GPT--生图组", text)
         self.assertIn("⚪ 暂无探测", text)
         self.assertIn("不是上游供应商数量", text)
+
+    def test_checkin_and_points(self):
+        text = render_checkin(
+            "用户",
+            {"ok": True, "reward": 11, "bonus": 2, "points": 31, "streak": 2},
+        )
+        self.assertIn("+11 积分", text)
+        self.assertIn("连续签到：**2 天**", text)
+        points = render_points(
+            "用户",
+            {
+                "points": 31,
+                "total_earned": 41,
+                "total_spent": 10,
+                "checkin_count": 2,
+                "current_streak": 2,
+                "best_streak": 2,
+                "last_checkin_date": "2026-12-12",
+            },
+        )
+        self.assertIn("当前积分：**31**", points)
+        self.assertIn("最近签到：2026-12-12", points)
+
+    def test_lottery_and_prize_pool(self):
+        text = render_lottery(
+            "用户",
+            {
+                "prize": {"name": "30 积分", "prize_type": "points"},
+                "reward_points": 30,
+                "cost_points": 10,
+                "points": 51,
+                "draw_count": 1,
+                "daily_limit": 10,
+            },
+        )
+        self.assertIn("抽中：**30 积分**", text)
+        self.assertIn("获得积分：**+30**", text)
+        pool = render_prize_pool(
+            [
+                {"name": "谢谢参与", "weight": 3, "stock": None, "enabled": True},
+                {"name": "10 积分", "weight": 1, "stock": 5, "enabled": True},
+            ],
+            10,
+            5,
+        )
+        self.assertIn("75.00%", pool)
+        self.assertIn("25.00%", pool)
 
 
 class DatabaseTests(unittest.TestCase):

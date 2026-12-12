@@ -336,6 +336,114 @@ def render_group_rates(sender_name: str, data: Any) -> str:
     return "\n".join(lines)
 
 
+def render_checkin(sender_name: str, data: dict[str, Any]) -> str:
+    if not data.get("ok"):
+        return "\n".join(
+            [
+                "# ✅ 每日签到",
+                "",
+                user_label(sender_name),
+                "",
+                "今天已经签到过了。",
+                f"连续签到：**{as_int(data.get('streak'))} 天**",
+                f"当前积分：**{as_int(data.get('points')):,}**",
+            ]
+        )
+    lines = [
+        "# ✅ 签到成功",
+        "",
+        user_label(sender_name),
+        "",
+        f"本次获得：**+{as_int(data.get('reward'))} 积分**",
+        f"连续签到：**{as_int(data.get('streak'))} 天**",
+        f"当前积分：**{as_int(data.get('points')):,}**",
+    ]
+    bonus = as_int(data.get("bonus"))
+    if bonus > 0:
+        lines.extend(["", f"> 本次包含连续签到加成 **+{bonus}**。"])
+    return "\n".join(lines)
+
+
+def render_points(sender_name: str, data: dict[str, Any]) -> str:
+    last_checkin = _format_time(data.get("last_checkin_date"))
+    return "\n".join(
+        [
+            "# 🏅 我的积分",
+            "",
+            user_label(sender_name),
+            "",
+            f"当前积分：**{as_int(data.get('points')):,}**",
+            f"累计获得：{as_int(data.get('total_earned')):,}",
+            f"累计消费：{as_int(data.get('total_spent')):,}",
+            f"签到次数：{as_int(data.get('checkin_count')):,}",
+            f"连续签到：{as_int(data.get('current_streak'))} 天",
+            f"最高连续：{as_int(data.get('best_streak'))} 天",
+            f"最近签到：{md_escape(last_checkin)}",
+        ]
+    )
+
+
+def render_lottery(sender_name: str, data: dict[str, Any]) -> str:
+    prize = data.get("prize") if isinstance(data.get("prize"), dict) else {}
+    prize_name = clean_inline(prize.get("name") or "奖品")
+    prize_type = str(prize.get("prize_type") or "none")
+    lines = [
+        "# 🎰 抽奖结果",
+        "",
+        user_label(sender_name),
+        "",
+        f"抽中：**{md_escape(prize_name)}**",
+        f"消耗积分：**-{as_int(data.get('cost_points'))}**",
+    ]
+    reward_points = as_int(data.get("reward_points"))
+    if prize_type == "points" and reward_points > 0:
+        lines.append(f"获得积分：**+{reward_points}**")
+    elif prize_type == "item":
+        lines.append("领取状态：**等待管理员发放**")
+        lines.append(f"领取编号：**#{as_int(data.get('record_id'))}**")
+    else:
+        lines.append("本次没有获得额外积分。")
+    lines.extend(
+        [
+            f"剩余积分：**{as_int(data.get('points')):,}**",
+            f"今日次数：{as_int(data.get('draw_count'))}/{as_int(data.get('daily_limit'))}",
+        ]
+    )
+    description = clean_inline(prize.get("description"))
+    if description:
+        lines.extend(["", f"> {md_escape(description)}"])
+    return "\n".join(lines)
+
+
+def render_prize_pool(data: Any, cost_points: int, daily_limit: int) -> str:
+    items = list_items(data)
+    enabled = [
+        item
+        for item in items
+        if bool(item.get("enabled", True)) and as_int(item.get("weight")) > 0
+    ]
+    total_weight = sum(as_int(item.get("weight")) for item in enabled)
+    lines = [
+        "# 🎁 积分奖池",
+        "",
+        f"每次消耗：**{as_int(cost_points)} 积分**",
+        f"每日上限：**{as_int(daily_limit)} 次**",
+        "",
+        "| 奖项 | 概率 | 库存 |",
+        "|---|---:|---:|",
+    ]
+    for item in enabled:
+        probability = as_int(item.get("weight")) / total_weight * 100 if total_weight else 0
+        stock = item.get("stock")
+        stock_text = "不限" if stock is None else f"{as_int(stock)}"
+        lines.append(
+            f"| {md_escape(clean_inline(item.get('name') or '奖品'))} | {probability:.2f}% | {stock_text} |"
+        )
+    if not enabled:
+        lines.append("| 暂无可用奖项 | 0% | 0 |")
+    return "\n".join(lines)
+
+
 def render_service_status(data: Any) -> str:
     groups = list_items(data)
     groups.sort(key=lambda item: (as_int(item.get("sort_order")), as_int(item.get("id"))))

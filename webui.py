@@ -99,6 +99,10 @@ class FApiDashboardAPI:
             ("/page/config/save", self.save_config, ["POST"], "Save push configuration"),
             ("/page/push/availability", self.push_availability, ["POST"], "Push availability now"),
             ("/page/push/announcements", self.push_announcements, ["POST"], "Check announcements now"),
+            ("/page/rewards", self.rewards, ["GET"], "Reward system overview"),
+            ("/page/rewards/config/save", self.save_reward_config, ["POST"], "Save reward configuration"),
+            ("/page/rewards/prizes/save", self.save_prizes, ["POST"], "Save lottery prizes"),
+            ("/page/rewards/records/deliver", self.deliver_prize, ["POST"], "Mark prize delivered"),
         ]
         for path, handler, methods, description in routes:
             self.plugin.context.register_web_api(
@@ -115,7 +119,7 @@ class FApiDashboardAPI:
             return json_response(
                 _jsonable(
                     {
-                        "version": "0.4.0",
+                        "version": "0.5.0",
                         "database_ready": self.plugin.storage.ready,
                         "admin_api_ready": self.plugin.client.has_admin_api,
                         "target_count": len(targets),
@@ -214,4 +218,72 @@ class FApiDashboardAPI:
             result = await self.plugin._push_announcements_once()
             return json_response({"ok": True, **result})
         except (DatabaseError, FApiError) as exc:
+            return error_response(str(exc), status_code=503)
+
+    def _reward_config_payload(self) -> dict[str, Any]:
+        return {
+            "enable_reward_system": self.plugin.enable_reward_system,
+            "checkin_min_points": self.plugin.checkin_min_points,
+            "checkin_max_points": self.plugin.checkin_max_points,
+            "checkin_streak_bonus": self.plugin.checkin_streak_bonus,
+            "checkin_streak_bonus_cap": self.plugin.checkin_streak_bonus_cap,
+            "lottery_cost_points": self.plugin.lottery_cost_points,
+            "lottery_daily_limit": self.plugin.lottery_daily_limit,
+            "reward_timezone": self.plugin.reward_timezone_name,
+        }
+
+    async def rewards(self):
+        try:
+            day_key, _ = self.plugin._reward_dates()
+            return json_response(
+                _jsonable(
+                    {
+                        "stats": await self.plugin.storage.get_reward_stats(day_key),
+                        "prizes": await self.plugin.storage.list_lottery_prizes(),
+                        "records": await self.plugin.storage.list_lottery_records(100),
+                        "config": self._reward_config_payload(),
+                    }
+                )
+            )
+        except DatabaseError as exc:
+            return error_response(str(exc), status_code=503)
+
+    async def save_reward_config(self):
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体格式错误", status_code=400)
+        try:
+            saved = await self.plugin.apply_reward_config(payload)
+            return json_response({"ok": True, "config": saved})
+        except (TypeError, ValueError) as exc:
+            return error_response(f"配置值格式错误: {exc}", status_code=400)
+        except Exception as exc:
+            logger.exception("F-API 控制台保存积分配置失败")
+            return error_response(f"保存配置失败: {exc}", status_code=500)
+
+    async def save_prizes(self):
+        payload = await request.json(default={})
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return error_response("奖池数据格式错误", status_code=400)
+        try:
+            prizes = await self.plugin.storage.replace_lottery_prizes(items)
+            return json_response({"ok": True, "items": _jsonable(prizes)})
+        except DatabaseError as exc:
+            return error_response(str(exc), status_code=400)
+
+    async def deliver_prize(self):
+        payload = await request.json(default={})
+        try:
+            record_id = int(payload.get("record_id")) if isinstance(payload, dict) else 0
+        except (TypeError, ValueError):
+            record_id = 0
+        if record_id <= 0:
+            return error_response("抽奖记录 ID 无效", status_code=400)
+        try:
+            updated = await self.plugin.storage.mark_lottery_delivered(record_id)
+            if not updated:
+                return error_response("记录不存在或已经发放", status_code=404)
+            return json_response({"ok": True})
+        except DatabaseError as exc:
             return error_response(str(exc), status_code=503)

@@ -147,6 +147,10 @@ class MySQLStorage:
         actions = self.table("pending_actions")
         logs = self.table("action_logs")
         push_targets = self.table("group_push_targets")
+        points_accounts = self.table("points_accounts")
+        point_transactions = self.table("point_transactions")
+        lottery_prizes = self.table("lottery_prizes")
+        lottery_records = self.table("lottery_records")
         statements = [
             f"""
             CREATE TABLE IF NOT EXISTS {users} (
@@ -220,10 +224,105 @@ class MySQLStorage:
                 KEY idx_last_seen_at (last_seen_at)
             ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {points_accounts} (
+                openid VARCHAR(64) NOT NULL,
+                points BIGINT NOT NULL DEFAULT 0,
+                total_earned BIGINT NOT NULL DEFAULT 0,
+                total_spent BIGINT NOT NULL DEFAULT 0,
+                checkin_count INT UNSIGNED NOT NULL DEFAULT 0,
+                current_streak INT UNSIGNED NOT NULL DEFAULT 0,
+                best_streak INT UNSIGNED NOT NULL DEFAULT 0,
+                last_checkin_date DATE NULL,
+                last_group_id VARCHAR(191) NULL,
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (openid),
+                KEY idx_points (points),
+                KEY idx_last_checkin_date (last_checkin_date)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {point_transactions} (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                openid VARCHAR(64) NOT NULL,
+                group_id VARCHAR(191) NOT NULL,
+                amount BIGINT NOT NULL,
+                balance_after BIGINT NOT NULL,
+                action VARCHAR(32) NOT NULL,
+                detail VARCHAR(255) NULL,
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (id),
+                KEY idx_openid_created_at (openid, created_at),
+                KEY idx_action_created_at (action, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {lottery_prizes} (
+                id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                name VARCHAR(100) NOT NULL,
+                prize_type VARCHAR(16) NOT NULL DEFAULT 'points',
+                points_amount INT UNSIGNED NOT NULL DEFAULT 0,
+                description VARCHAR(255) NULL,
+                weight INT UNSIGNED NOT NULL DEFAULT 1,
+                stock INT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                sort_order INT NOT NULL DEFAULT 0,
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (id),
+                KEY idx_enabled_sort (enabled, sort_order)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {lottery_records} (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                openid VARCHAR(64) NOT NULL,
+                group_id VARCHAR(191) NOT NULL,
+                draw_date DATE NOT NULL,
+                prize_id INT UNSIGNED NULL,
+                prize_name VARCHAR(100) NOT NULL,
+                prize_type VARCHAR(16) NOT NULL,
+                prize_value INT UNSIGNED NOT NULL DEFAULT 0,
+                cost_points INT UNSIGNED NOT NULL DEFAULT 0,
+                balance_after BIGINT NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'completed',
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                delivered_at DATETIME(6) NULL,
+                PRIMARY KEY (id),
+                KEY idx_openid_draw_date (openid, draw_date),
+                KEY idx_draw_date (draw_date),
+                KEY idx_status_created_at (status, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
         ]
         for statement in statements:
             await self._execute(statement)
         await self._migrate_group_push_targets()
+        await self._seed_lottery_prizes()
+
+    async def _seed_lottery_prizes(self) -> None:
+        row = await self._fetchone(
+            f"SELECT COUNT(*) AS total FROM {self.table('lottery_prizes')}"
+        )
+        if row and int(row.get("total") or 0) > 0:
+            return
+        defaults = [
+            ("谢谢参与", "none", 0, "本次没有获得额外积分", 45, None, 1, 10),
+            ("5 积分", "points", 5, "立即增加 5 积分", 30, None, 1, 20),
+            ("10 积分", "points", 10, "立即增加 10 积分", 18, None, 1, 30),
+            ("30 积分", "points", 30, "立即增加 30 积分", 6, None, 1, 40),
+            ("100 积分", "points", 100, "立即增加 100 积分", 1, None, 1, 50),
+        ]
+        for item in defaults:
+            await self._execute(
+                f"""
+                INSERT INTO {self.table('lottery_prizes')}
+                    (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                item,
+            )
 
     async def _migrate_group_push_targets(self) -> None:
         table_name = f"{self.table_prefix}_group_push_targets"
@@ -534,4 +633,419 @@ class MySQLStorage:
             LIMIT {limit}
             """
         )
+
+    async def get_points_account(self, openid: str, group_id: str = "") -> dict[str, Any]:
+        openid = str(openid or "")[:64]
+        await self._execute(
+            f"""
+            INSERT INTO {self.table('points_accounts')} (openid, last_group_id)
+            VALUES (%s, %s)
+            ON DUPLICATE KEY UPDATE
+                last_group_id = CASE WHEN VALUES(last_group_id) <> '' THEN VALUES(last_group_id) ELSE last_group_id END
+            """,
+            (openid, str(group_id or "")[:191]),
+        )
+        row = await self._fetchone(
+            f"""
+            SELECT openid, points, total_earned, total_spent, checkin_count,
+                   current_streak, best_streak, last_checkin_date, updated_at
+            FROM {self.table('points_accounts')}
+            WHERE openid = %s
+            """,
+            (openid,),
+        )
+        return row or {
+            "openid": openid,
+            "points": 0,
+            "total_earned": 0,
+            "total_spent": 0,
+            "checkin_count": 0,
+            "current_streak": 0,
+            "best_streak": 0,
+            "last_checkin_date": None,
+        }
+
+    async def daily_checkin(
+        self,
+        openid: str,
+        group_id: str,
+        day_key: str,
+        yesterday_key: str,
+        base_reward: int,
+        streak_bonus: int,
+        streak_bonus_cap: int,
+    ) -> dict[str, Any]:
+        self.ensure_ready()
+        assert self.pool is not None
+        openid = str(openid or "")[:64]
+        group_id = str(group_id or "")[:191]
+        base_reward = max(0, int(base_reward))
+        streak_bonus = max(0, int(streak_bonus))
+        streak_bonus_cap = max(0, int(streak_bonus_cap))
+        try:
+            async with self.pool.acquire() as connection:
+                await connection.begin()
+                try:
+                    async with connection.cursor(aiomysql.DictCursor) as cursor:
+                        await cursor.execute(
+                            f"""
+                            INSERT IGNORE INTO {self.table('points_accounts')}
+                                (openid, last_group_id)
+                            VALUES (%s, %s)
+                            """,
+                            (openid, group_id),
+                        )
+                        await cursor.execute(
+                            f"""
+                            SELECT points, total_earned, checkin_count, current_streak,
+                                   best_streak, last_checkin_date
+                            FROM {self.table('points_accounts')}
+                            WHERE openid = %s
+                            FOR UPDATE
+                            """,
+                            (openid,),
+                        )
+                        row = dict(await cursor.fetchone() or {})
+                        last_date = str(row.get("last_checkin_date") or "")
+                        if last_date == day_key:
+                            await connection.commit()
+                            return {
+                                "ok": False,
+                                "reason": "already_checked_in",
+                                "points": int(row.get("points") or 0),
+                                "streak": int(row.get("current_streak") or 0),
+                            }
+                        streak = int(row.get("current_streak") or 0) + 1 if last_date == yesterday_key else 1
+                        bonus = min(max(streak - 1, 0) * streak_bonus, streak_bonus_cap)
+                        reward = base_reward + bonus
+                        points = int(row.get("points") or 0) + reward
+                        best_streak = max(int(row.get("best_streak") or 0), streak)
+                        await cursor.execute(
+                            f"""
+                            UPDATE {self.table('points_accounts')}
+                            SET points = %s,
+                                total_earned = total_earned + %s,
+                                checkin_count = checkin_count + 1,
+                                current_streak = %s,
+                                best_streak = %s,
+                                last_checkin_date = %s,
+                                last_group_id = %s
+                            WHERE openid = %s
+                            """,
+                            (points, reward, streak, best_streak, day_key, group_id, openid),
+                        )
+                        await cursor.execute(
+                            f"""
+                            INSERT INTO {self.table('point_transactions')}
+                                (openid, group_id, amount, balance_after, action, detail)
+                            VALUES (%s, %s, %s, %s, 'checkin', %s)
+                            """,
+                            (openid, group_id, reward, points, f"连续签到 {streak} 天"),
+                        )
+                    await connection.commit()
+                    return {
+                        "ok": True,
+                        "reward": reward,
+                        "base_reward": base_reward,
+                        "bonus": bonus,
+                        "points": points,
+                        "streak": streak,
+                        "best_streak": best_streak,
+                    }
+                except Exception:
+                    await connection.rollback()
+                    raise
+        except DatabaseError:
+            raise
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise DatabaseError(f"签到事务失败：{exc}") from exc
+
+    async def list_lottery_prizes(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        where = "WHERE enabled = 1 AND weight > 0 AND (stock IS NULL OR stock > 0)" if enabled_only else ""
+        return await self._fetchall(
+            f"""
+            SELECT id, name, prize_type, points_amount, description, weight,
+                   stock, enabled, sort_order, created_at, updated_at
+            FROM {self.table('lottery_prizes')}
+            {where}
+            ORDER BY sort_order ASC, id ASC
+            """
+        )
+
+    async def replace_lottery_prizes(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[tuple[Any, ...]] = []
+        for index, item in enumerate(items[:50]):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()[:100]
+            if not name:
+                continue
+            prize_type = str(item.get("prize_type") or "points").strip().lower()
+            if prize_type not in {"points", "item", "none"}:
+                prize_type = "points"
+            try:
+                points_amount = max(0, min(int(item.get("points_amount") or 0), 1000000))
+                weight = max(0, min(int(item.get("weight") or 0), 1000000))
+                stock_value = item.get("stock")
+                stock_text = "" if stock_value is None else str(stock_value).strip()
+                stock = (
+                    None
+                    if stock_text in {"", "-1"}
+                    else max(0, min(int(stock_text), 1000000))
+                )
+                sort_order = max(
+                    -100000,
+                    min(int(item.get("sort_order", (index + 1) * 10)), 100000),
+                )
+            except (TypeError, ValueError) as exc:
+                raise DatabaseError(f"奖项“{name}”的积分、权重或库存格式错误") from exc
+            if prize_type != "points":
+                points_amount = 0
+            enabled = 1 if bool(item.get("enabled", True)) else 0
+            description = str(item.get("description") or "").strip()[:255] or None
+            normalized.append(
+                (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
+            )
+        if not normalized or not any(row[6] and row[4] > 0 for row in normalized):
+            raise DatabaseError("奖池至少需要一个已启用且权重大于 0 的奖项")
+        self.ensure_ready()
+        assert self.pool is not None
+        try:
+            async with self.pool.acquire() as connection:
+                await connection.begin()
+                try:
+                    async with connection.cursor() as cursor:
+                        await cursor.execute(f"DELETE FROM {self.table('lottery_prizes')}")
+                        await cursor.executemany(
+                            f"""
+                            INSERT INTO {self.table('lottery_prizes')}
+                                (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            normalized,
+                        )
+                    await connection.commit()
+                except Exception:
+                    await connection.rollback()
+                    raise
+        except DatabaseError:
+            raise
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise DatabaseError(f"保存奖池失败：{exc}") from exc
+        return await self.list_lottery_prizes()
+
+    async def draw_lottery(
+        self,
+        openid: str,
+        group_id: str,
+        day_key: str,
+        cost_points: int,
+        daily_limit: int,
+    ) -> dict[str, Any]:
+        self.ensure_ready()
+        assert self.pool is not None
+        openid = str(openid or "")[:64]
+        group_id = str(group_id or "")[:191]
+        cost_points = max(0, int(cost_points))
+        daily_limit = max(1, int(daily_limit))
+        try:
+            async with self.pool.acquire() as connection:
+                await connection.begin()
+                try:
+                    async with connection.cursor(aiomysql.DictCursor) as cursor:
+                        await cursor.execute(
+                            f"""
+                            INSERT IGNORE INTO {self.table('points_accounts')}
+                                (openid, last_group_id)
+                            VALUES (%s, %s)
+                            """,
+                            (openid, group_id),
+                        )
+                        await cursor.execute(
+                            f"""
+                            SELECT points
+                            FROM {self.table('points_accounts')}
+                            WHERE openid = %s
+                            FOR UPDATE
+                            """,
+                            (openid,),
+                        )
+                        account = dict(await cursor.fetchone() or {})
+                        current_points = int(account.get("points") or 0)
+                        await cursor.execute(
+                            f"""
+                            SELECT COUNT(*) AS total
+                            FROM {self.table('lottery_records')}
+                            WHERE openid = %s AND draw_date = %s
+                            """,
+                            (openid, day_key),
+                        )
+                        draw_count = int((await cursor.fetchone() or {}).get("total") or 0)
+                        if draw_count >= daily_limit:
+                            await connection.commit()
+                            return {
+                                "ok": False,
+                                "reason": "daily_limit",
+                                "points": current_points,
+                                "draw_count": draw_count,
+                                "daily_limit": daily_limit,
+                            }
+                        if current_points < cost_points:
+                            await connection.commit()
+                            return {
+                                "ok": False,
+                                "reason": "insufficient_points",
+                                "points": current_points,
+                                "cost_points": cost_points,
+                            }
+                        await cursor.execute(
+                            f"""
+                            SELECT id, name, prize_type, points_amount, description,
+                                   weight, stock
+                            FROM {self.table('lottery_prizes')}
+                            WHERE enabled = 1 AND weight > 0 AND (stock IS NULL OR stock > 0)
+                            ORDER BY sort_order ASC, id ASC
+                            FOR UPDATE
+                            """
+                        )
+                        prizes = [dict(row) for row in await cursor.fetchall()]
+                        total_weight = sum(int(item.get("weight") or 0) for item in prizes)
+                        if total_weight <= 0:
+                            await connection.commit()
+                            return {"ok": False, "reason": "empty_pool", "points": current_points}
+                        roll = secrets.randbelow(total_weight) + 1
+                        selected = prizes[-1]
+                        cursor_weight = 0
+                        for item in prizes:
+                            cursor_weight += int(item.get("weight") or 0)
+                            if roll <= cursor_weight:
+                                selected = item
+                                break
+                        prize_type = str(selected.get("prize_type") or "none")
+                        reward_points = int(selected.get("points_amount") or 0) if prize_type == "points" else 0
+                        balance_after = current_points - cost_points + reward_points
+                        await cursor.execute(
+                            f"""
+                            UPDATE {self.table('points_accounts')}
+                            SET points = %s,
+                                total_spent = total_spent + %s,
+                                total_earned = total_earned + %s,
+                                last_group_id = %s
+                            WHERE openid = %s
+                            """,
+                            (balance_after, cost_points, reward_points, group_id, openid),
+                        )
+                        if selected.get("stock") is not None:
+                            await cursor.execute(
+                                f"""
+                                UPDATE {self.table('lottery_prizes')}
+                                SET stock = stock - 1
+                                WHERE id = %s AND stock > 0
+                                """,
+                                (selected["id"],),
+                            )
+                        status = "pending" if prize_type == "item" else "completed"
+                        await cursor.execute(
+                            f"""
+                            INSERT INTO {self.table('lottery_records')}
+                                (openid, group_id, draw_date, prize_id, prize_name, prize_type,
+                                 prize_value, cost_points, balance_after, status)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                openid,
+                                group_id,
+                                day_key,
+                                selected.get("id"),
+                                str(selected.get("name") or "奖品")[:100],
+                                prize_type,
+                                reward_points,
+                                cost_points,
+                                balance_after,
+                                status,
+                            ),
+                        )
+                        record_id = cursor.lastrowid
+                        await cursor.execute(
+                            f"""
+                            INSERT INTO {self.table('point_transactions')}
+                                (openid, group_id, amount, balance_after, action, detail)
+                            VALUES (%s, %s, %s, %s, 'lottery', %s)
+                            """,
+                            (
+                                openid,
+                                group_id,
+                                reward_points - cost_points,
+                                balance_after,
+                                f"抽中 {str(selected.get('name') or '奖品')[:100]}",
+                            ),
+                        )
+                    await connection.commit()
+                    return {
+                        "ok": True,
+                        "record_id": record_id,
+                        "prize": selected,
+                        "reward_points": reward_points,
+                        "cost_points": cost_points,
+                        "points": balance_after,
+                        "draw_count": draw_count + 1,
+                        "daily_limit": daily_limit,
+                        "status": status,
+                    }
+                except Exception:
+                    await connection.rollback()
+                    raise
+        except DatabaseError:
+            raise
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise DatabaseError(f"抽奖事务失败：{exc}") from exc
+
+    async def get_reward_stats(self, day_key: str) -> dict[str, Any]:
+        account = await self._fetchone(
+            f"""
+            SELECT COUNT(*) AS user_count,
+                   COALESCE(SUM(points), 0) AS points_total,
+                   COALESCE(SUM(total_earned), 0) AS earned_total,
+                   COALESCE(SUM(total_spent), 0) AS spent_total,
+                   COALESCE(SUM(last_checkin_date = %s), 0) AS checkins_today
+            FROM {self.table('points_accounts')}
+            """,
+            (day_key,),
+        ) or {}
+        draws = await self._fetchone(
+            f"""
+            SELECT COUNT(*) AS draws_today,
+                   COALESCE(SUM(prize_type = 'item' AND status = 'pending'), 0) AS pending_items
+            FROM {self.table('lottery_records')}
+            WHERE draw_date = %s
+            """,
+            (day_key,),
+        ) or {}
+        return {**account, **draws}
+
+    async def list_lottery_records(self, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        return await self._fetchall(
+            f"""
+            SELECT id, openid, group_id, draw_date, prize_name, prize_type,
+                   prize_value, cost_points, balance_after, status, created_at, delivered_at
+            FROM {self.table('lottery_records')}
+            ORDER BY id DESC
+            LIMIT {limit}
+            """
+        )
+
+    async def mark_lottery_delivered(self, record_id: int) -> bool:
+        affected = await self._execute(
+            f"""
+            UPDATE {self.table('lottery_records')}
+            SET status = 'completed', delivered_at = UTC_TIMESTAMP(6)
+            WHERE id = %s AND status = 'pending'
+            """,
+            (max(1, int(record_id)),),
+        )
+        return affected > 0
 

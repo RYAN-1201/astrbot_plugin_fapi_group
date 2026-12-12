@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -19,6 +22,10 @@ from .renderers import (
     render_announcements,
     render_balance,
     render_group_rates,
+    render_checkin,
+    render_lottery,
+    render_points,
+    render_prize_pool,
     render_service_status,
     render_subscriptions,
     render_usage,
@@ -29,6 +36,33 @@ from .webui import FApiDashboardAPI
 
 
 GROUP_MESSAGE = filter.EventMessageType.GROUP_MESSAGE
+
+
+def _resolve_reward_timezone(value: str):
+    name = str(value or "Asia/Shanghai").strip()
+    fixed_offsets = {
+        "Asia/Shanghai": 8,
+        "Asia/Chongqing": 8,
+        "Asia/Hong_Kong": 8,
+        "Asia/Taipei": 8,
+        "UTC": 0,
+    }
+    if name in fixed_offsets:
+        return timezone(timedelta(hours=fixed_offsets[name]))
+    match = re.fullmatch(r"UTC([+-])(\d{1,2})(?::?(\d{2}))?", name, flags=re.IGNORECASE)
+    if match:
+        hours = int(match.group(2))
+        minutes = int(match.group(3) or 0)
+        if hours > 14 or minutes > 59:
+            raise ValueError("时区偏移范围无效")
+        offset = timedelta(hours=hours, minutes=minutes)
+        if match.group(1) == "-":
+            offset = -offset
+        return timezone(offset)
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError("时区名称无效") from exc
 
 
 class FApiGroupPlugin(Star):
@@ -53,6 +87,24 @@ class FApiGroupPlugin(Star):
             1,
             min(int(config.get("announcement_check_interval_minutes", 5)), 1440),
         ) * 60
+        self.enable_reward_system = bool(config.get("enable_reward_system", True))
+        self.checkin_min_points = max(0, min(int(config.get("checkin_min_points", 5)), 1000000))
+        self.checkin_max_points = max(
+            self.checkin_min_points,
+            min(int(config.get("checkin_max_points", 15)), 1000000),
+        )
+        self.checkin_streak_bonus = max(0, min(int(config.get("checkin_streak_bonus", 2)), 100000))
+        self.checkin_streak_bonus_cap = max(
+            0, min(int(config.get("checkin_streak_bonus_cap", 20)), 1000000)
+        )
+        self.lottery_cost_points = max(0, min(int(config.get("lottery_cost_points", 10)), 1000000))
+        self.lottery_daily_limit = max(1, min(int(config.get("lottery_daily_limit", 10)), 1000))
+        self.reward_timezone_name = str(config.get("reward_timezone", "Asia/Shanghai") or "Asia/Shanghai")
+        try:
+            self.reward_timezone = _resolve_reward_timezone(self.reward_timezone_name)
+        except ValueError:
+            self.reward_timezone_name = "Asia/Shanghai"
+            self.reward_timezone = _resolve_reward_timezone(self.reward_timezone_name)
         self._button_clicks: dict[tuple[str, str, str], float] = {}
         self._group_touch_at: dict[str, float] = {}
         self._auto_push_tasks: list[asyncio.Task[Any]] = []
@@ -142,6 +194,58 @@ class FApiGroupPlugin(Star):
         await self._stop_auto_push_tasks()
         self._start_auto_push_tasks()
         return updates
+
+    async def apply_reward_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(payload.get("enable_reward_system", self.enable_reward_system))
+        minimum = max(0, min(int(payload.get("checkin_min_points", self.checkin_min_points)), 1000000))
+        maximum = max(minimum, min(int(payload.get("checkin_max_points", self.checkin_max_points)), 1000000))
+        streak_bonus = max(
+            0, min(int(payload.get("checkin_streak_bonus", self.checkin_streak_bonus)), 100000)
+        )
+        streak_cap = max(
+            0,
+            min(int(payload.get("checkin_streak_bonus_cap", self.checkin_streak_bonus_cap)), 1000000),
+        )
+        lottery_cost = max(
+            0, min(int(payload.get("lottery_cost_points", self.lottery_cost_points)), 1000000)
+        )
+        daily_limit = max(
+            1, min(int(payload.get("lottery_daily_limit", self.lottery_daily_limit)), 1000)
+        )
+        timezone_name = str(payload.get("reward_timezone", self.reward_timezone_name) or "Asia/Shanghai")
+        timezone_value = _resolve_reward_timezone(timezone_name)
+        updates = {
+            "enable_reward_system": enabled,
+            "checkin_min_points": minimum,
+            "checkin_max_points": maximum,
+            "checkin_streak_bonus": streak_bonus,
+            "checkin_streak_bonus_cap": streak_cap,
+            "lottery_cost_points": lottery_cost,
+            "lottery_daily_limit": daily_limit,
+            "reward_timezone": timezone_name,
+        }
+        self.config.update(updates)
+        save_async = getattr(self.config, "save_config_async", None)
+        if callable(save_async):
+            await save_async()
+        else:
+            save_sync = getattr(self.config, "save_config", None)
+            if callable(save_sync):
+                await asyncio.to_thread(save_sync)
+        self.enable_reward_system = enabled
+        self.checkin_min_points = minimum
+        self.checkin_max_points = maximum
+        self.checkin_streak_bonus = streak_bonus
+        self.checkin_streak_bonus_cap = streak_cap
+        self.lottery_cost_points = lottery_cost
+        self.lottery_daily_limit = daily_limit
+        self.reward_timezone_name = timezone_name
+        self.reward_timezone = timezone_value
+        return updates
+
+    def _reward_dates(self) -> tuple[str, str]:
+        today = datetime.now(self.reward_timezone).date()
+        return today.isoformat(), (today - timedelta(days=1)).isoformat()
 
     async def _remember_group(self, event: AstrMessageEvent) -> None:
         group_id = self._group_id(event)
@@ -353,6 +457,21 @@ class FApiGroupPlugin(Star):
                 self._custom_button("💰 查询余额", "fapi_balance", "primary"),
             ),
         ]
+        if self.enable_reward_system:
+            rows.extend(
+                [
+                    self._row(
+                        self._custom_button("✅ 每日签到", "fapi_checkin", "success"),
+                        self._custom_button("🏅 我的积分", "fapi_points"),
+                    ),
+                    self._row(
+                        self._custom_button("🎰 积分抽奖", "fapi_lottery", "primary"),
+                        self._custom_button("📡 分组可用性", "fapi_status"),
+                    ),
+                ]
+            )
+        else:
+            rows.append(self._row(self._custom_button("📡 分组可用性", "fapi_status")))
         if self.client.has_admin_api:
             rows.extend(
                 [
@@ -366,14 +485,14 @@ class FApiGroupPlugin(Star):
                     ),
                 ]
             )
-        rows.append(self._row(self._custom_button("📡 分组可用性", "fapi_status")))
-        rows.append(
-            self._row(
-                self._custom_button("🔓 解除绑定", "fapi_unbind", "danger"),
-                self._url_button("🌐 打开网站", self.website_url),
+        else:
+            rows.append(
+                self._row(
+                    self._custom_button("🔓 解除绑定", "fapi_unbind", "danger"),
+                    self._url_button("🌐 打开网站", self.website_url),
+                )
             )
-        )
-        return rows
+        return rows[:5]
 
     def _friendly_error(self, error: Exception) -> str:
         if isinstance(error, DatabaseError):
@@ -541,6 +660,150 @@ class FApiGroupPlugin(Star):
             text = f"# 📡 分组可用性\n\n{self._friendly_error(exc)}"
         return self._result(event, text, self._back_refresh_rows("fapi_status"))
 
+    async def _checkin_result(self, event: AstrMessageEvent):
+        if not self.enable_reward_system:
+            return self._result(event, "# ✅ 每日签到\n\n签到积分功能当前已关闭。")
+        day_key, yesterday_key = self._reward_dates()
+        base_reward = self.checkin_min_points + secrets.randbelow(
+            self.checkin_max_points - self.checkin_min_points + 1
+        )
+        try:
+            data = await self.storage.daily_checkin(
+                self._sender_id(event),
+                self._group_id(event),
+                day_key,
+                yesterday_key,
+                base_reward,
+                self.checkin_streak_bonus,
+                self.checkin_streak_bonus_cap,
+            )
+            await self._log_action(
+                event,
+                "checkin",
+                bool(data.get("ok")),
+                str(data.get("reason") or ""),
+            )
+            text = render_checkin(self._sender_name(event), data)
+        except DatabaseError as exc:
+            await self._log_action(event, "checkin", False, type(exc).__name__)
+            text = f"# ✅ 每日签到\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("🎰 去抽奖", "fapi_lottery", "primary"),
+                    self._custom_button("🏅 我的积分", "fapi_points"),
+                ),
+                self._row(self._custom_button("🏠 返回菜单", "fapi_menu")),
+            ]
+        return self._result(event, text, rows)
+
+    async def _points_result(self, event: AstrMessageEvent):
+        if not self.enable_reward_system:
+            return self._result(event, "# 🏅 我的积分\n\n签到积分功能当前已关闭。")
+        try:
+            data = await self.storage.get_points_account(
+                self._sender_id(event), self._group_id(event)
+            )
+            await self._log_action(event, "points", True)
+            text = render_points(self._sender_name(event), data)
+        except DatabaseError as exc:
+            await self._log_action(event, "points", False, type(exc).__name__)
+            text = f"# 🏅 我的积分\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("✅ 每日签到", "fapi_checkin", "success"),
+                    self._custom_button("🎰 积分抽奖", "fapi_lottery", "primary"),
+                ),
+                self._row(
+                    self._custom_button("🎁 查看奖池", "fapi_prize_pool"),
+                    self._custom_button("🏠 返回菜单", "fapi_menu"),
+                ),
+            ]
+        return self._result(event, text, rows)
+
+    async def _lottery_result(self, event: AstrMessageEvent):
+        if not self.enable_reward_system:
+            return self._result(event, "# 🎰 积分抽奖\n\n签到积分功能当前已关闭。")
+        day_key, _ = self._reward_dates()
+        try:
+            data = await self.storage.draw_lottery(
+                self._sender_id(event),
+                self._group_id(event),
+                day_key,
+                self.lottery_cost_points,
+                self.lottery_daily_limit,
+            )
+            if data.get("ok"):
+                text = render_lottery(self._sender_name(event), data)
+                await self._log_action(event, "lottery", True)
+            elif data.get("reason") == "insufficient_points":
+                text = "\n".join(
+                    [
+                        "# 🎰 积分抽奖",
+                        "",
+                        user_label(self._sender_name(event)),
+                        "",
+                        f"抽奖需要 **{self.lottery_cost_points} 积分**。",
+                        f"当前积分：**{int(data.get('points') or 0):,}**",
+                        "可以先完成每日签到领取积分。",
+                    ]
+                )
+                await self._log_action(event, "lottery", False, "insufficient_points")
+            elif data.get("reason") == "daily_limit":
+                text = "\n".join(
+                    [
+                        "# 🎰 积分抽奖",
+                        "",
+                        user_label(self._sender_name(event)),
+                        "",
+                        f"今天已经抽了 **{int(data.get('draw_count') or 0)} 次**，",
+                        f"每日上限为 **{self.lottery_daily_limit} 次**。",
+                    ]
+                )
+                await self._log_action(event, "lottery", False, "daily_limit")
+            else:
+                text = "# 🎰 积分抽奖\n\n奖池当前没有可抽取的奖项。"
+                await self._log_action(event, "lottery", False, "empty_pool")
+        except DatabaseError as exc:
+            await self._log_action(event, "lottery", False, type(exc).__name__)
+            text = f"# 🎰 积分抽奖\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("🎰 再抽一次", "fapi_lottery", "primary"),
+                    self._custom_button("🏅 我的积分", "fapi_points"),
+                ),
+                self._row(
+                    self._custom_button("🎁 查看奖池", "fapi_prize_pool"),
+                    self._custom_button("🏠 返回菜单", "fapi_menu"),
+                ),
+            ]
+        return self._result(event, text, rows)
+
+    async def _prize_pool_result(self, event: AstrMessageEvent):
+        try:
+            prizes = await self.storage.list_lottery_prizes(enabled_only=True)
+            text = render_prize_pool(
+                prizes, self.lottery_cost_points, self.lottery_daily_limit
+            )
+            await self._log_action(event, "prize_pool", True)
+        except DatabaseError as exc:
+            await self._log_action(event, "prize_pool", False, type(exc).__name__)
+            text = f"# 🎁 积分奖池\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("🎰 开始抽奖", "fapi_lottery", "primary"),
+                    self._custom_button("🏠 返回菜单", "fapi_menu"),
+                )
+            ]
+        return self._result(event, text, rows)
+
     def _back_refresh_rows(self, refresh_action: str) -> list[Any]:
         if not self._buttons_supported():
             return []
@@ -648,6 +911,30 @@ class FApiGroupPlugin(Star):
     async def status(self, event: AstrMessageEvent):
         """查看模型广场的逐分组可用性探测结果。"""
         yield await self._status_result(event)
+
+    @filter.command("签到", alias={"每日签到", "checkin"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def checkin(self, event: AstrMessageEvent):
+        """每日签到领取积分。"""
+        yield await self._checkin_result(event)
+
+    @filter.command("积分", alias={"我的积分", "points"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def points(self, event: AstrMessageEvent):
+        """查看签到积分。"""
+        yield await self._points_result(event)
+
+    @filter.command("抽奖", alias={"积分抽奖", "lottery"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def lottery(self, event: AstrMessageEvent):
+        """消耗积分进行抽奖。"""
+        yield await self._lottery_result(event)
+
+    @filter.command("奖池", alias={"抽奖奖池", "prizes"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def prize_pool(self, event: AstrMessageEvent):
+        """查看积分抽奖奖池。"""
+        yield await self._prize_pool_result(event)
 
     @filter.command("余额模式")
     @filter.event_message_type(GROUP_MESSAGE)
@@ -760,6 +1047,9 @@ class FApiGroupPlugin(Star):
                 "4. 每个 QQ 只能绑定一个网站账号。",
                 "5. `/余额模式 精确|状态` 可以设置本群余额显示方式。",
                 "6. `/余额阈值 3` 可以设置低余额提示金额。",
+                "7. `/签到` 每天领取一次积分，连续签到可获得加成。",
+                "8. `/积分` 查看积分、签到次数和连续签到记录。",
+                "9. `/抽奖` 消耗积分抽奖，`/奖池` 查看奖项和概率。",
             ]
         ) + extra
         rows = []
@@ -867,6 +1157,38 @@ class FApiGroupPlugin(Star):
         if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_status"):
             return
         yield await self._status_result(event)
+
+    @filter.button_action("fapi_checkin")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_checkin(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_checkin"):
+            return
+        yield await self._checkin_result(event)
+
+    @filter.button_action("fapi_points")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_points(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_points"):
+            return
+        yield await self._points_result(event)
+
+    @filter.button_action("fapi_lottery")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_lottery(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_lottery"):
+            return
+        yield await self._lottery_result(event)
+
+    @filter.button_action("fapi_prize_pool")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_prize_pool(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_prize_pool"):
+            return
+        yield await self._prize_pool_result(event)
 
     @filter.button_action("fapi_unbind")
     @filter.event_message_type(GROUP_MESSAGE)
