@@ -25,6 +25,7 @@ from .renderers import (
     select_new_announcements,
     user_label,
 )
+from .webui import FApiDashboardAPI
 
 
 GROUP_MESSAGE = filter.EventMessageType.GROUP_MESSAGE
@@ -62,6 +63,8 @@ class FApiGroupPlugin(Star):
             timeout=int(config.get("request_timeout", 10)),
         )
         self.storage = MySQLStorage(config)
+        self.dashboard_api = FApiDashboardAPI(self)
+        self.dashboard_api.register()
 
     async def initialize(self):
         try:
@@ -95,6 +98,51 @@ class FApiGroupPlugin(Star):
             else:
                 logger.warning("新公告自动推送未启动：管理员 API Key 未配置")
 
+    async def _stop_auto_push_tasks(self) -> None:
+        for task in self._auto_push_tasks:
+            task.cancel()
+        if self._auto_push_tasks:
+            await asyncio.gather(*self._auto_push_tasks, return_exceptions=True)
+        self._auto_push_tasks.clear()
+
+    async def apply_push_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        availability_enabled = bool(
+            payload.get("enable_availability_auto_push", self.enable_availability_auto_push)
+        )
+        announcement_enabled = bool(
+            payload.get("enable_announcement_auto_push", self.enable_announcement_auto_push)
+        )
+        availability_minutes = max(
+            5,
+            min(int(payload.get("availability_push_interval_minutes", 60)), 1440),
+        )
+        announcement_minutes = max(
+            1,
+            min(int(payload.get("announcement_check_interval_minutes", 5)), 1440),
+        )
+        updates = {
+            "enable_availability_auto_push": availability_enabled,
+            "availability_push_interval_minutes": availability_minutes,
+            "enable_announcement_auto_push": announcement_enabled,
+            "announcement_check_interval_minutes": announcement_minutes,
+        }
+        self.config.update(updates)
+        save_async = getattr(self.config, "save_config_async", None)
+        if callable(save_async):
+            await save_async()
+        else:
+            save_sync = getattr(self.config, "save_config", None)
+            if callable(save_sync):
+                await asyncio.to_thread(save_sync)
+
+        self.enable_availability_auto_push = availability_enabled
+        self.availability_push_interval_seconds = availability_minutes * 60
+        self.enable_announcement_auto_push = announcement_enabled
+        self.announcement_check_interval_seconds = announcement_minutes * 60
+        await self._stop_auto_push_tasks()
+        self._start_auto_push_tasks()
+        return updates
+
     async def _remember_group(self, event: AstrMessageEvent) -> None:
         group_id = self._group_id(event)
         origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
@@ -116,29 +164,42 @@ class FApiGroupPlugin(Star):
             chain.use_markdown_ = self.enable_markdown
         await self.context.send_message(unified_msg_origin, chain)
 
-    async def _push_availability_once(self) -> None:
-        targets = await self.storage.list_push_targets()
+    async def _push_availability_once(self) -> dict[str, int]:
+        targets = await self.storage.list_push_targets("availability")
         if not targets:
-            return
+            return {"sent": 0, "total": 0, "failed": 0}
         text = render_service_status(await self.client.get_service_status())
         sent = 0
+        failed = 0
         for target in targets:
+            group_id = str(target.get("group_id") or "")
             origin = str(target.get("unified_msg_origin") or "")
             if not origin:
                 continue
             try:
                 await self._send_group_push(origin, text)
+                await self.storage.mark_group_push_result(group_id, "availability")
                 sent += 1
             except Exception as exc:
+                failed += 1
+                try:
+                    await self.storage.mark_group_push_result(
+                        group_id, "availability", error=str(exc)
+                    )
+                except DatabaseError:
+                    pass
                 logger.warning("分组可用性自动推送失败 group=%s: %s", target.get("group_id"), exc)
         logger.info("分组可用性自动推送完成: %s/%s 个群", sent, len(targets))
+        return {"sent": sent, "total": len(targets), "failed": failed}
 
-    async def _push_announcements_once(self) -> None:
-        targets = await self.storage.list_push_targets()
+    async def _push_announcements_once(self) -> dict[str, int]:
+        targets = await self.storage.list_push_targets("announcement")
         if not targets:
-            return
+            return {"sent": 0, "total": 0, "initialized": 0, "failed": 0}
         data = await self.client.get_announcements()
         sent = 0
+        initialized = 0
+        failed = 0
         for target in targets:
             group_id = str(target.get("group_id") or "")
             origin = str(target.get("unified_msg_origin") or "")
@@ -148,16 +209,31 @@ class FApiGroupPlugin(Star):
                 continue
             if not new_items:
                 await self.storage.set_announcement_cursor(group_id, latest_key)
+                initialized += 1
                 continue
             try:
                 text = render_announcements(new_items)
                 await self._send_group_push(origin, text)
                 await self.storage.set_announcement_cursor(group_id, latest_key)
+                await self.storage.mark_group_push_result(group_id, "announcement")
                 sent += 1
             except Exception as exc:
+                failed += 1
+                try:
+                    await self.storage.mark_group_push_result(
+                        group_id, "announcement", error=str(exc)
+                    )
+                except DatabaseError:
+                    pass
                 logger.warning("新公告自动推送失败 group=%s: %s", group_id, exc)
         if sent:
             logger.info("新公告自动推送完成: %s 个群", sent)
+        return {
+            "sent": sent,
+            "total": len(targets),
+            "initialized": initialized,
+            "failed": failed,
+        }
 
     async def _availability_push_loop(self) -> None:
         try:
@@ -817,11 +893,7 @@ class FApiGroupPlugin(Star):
         yield await self._cancel_unbind_result(event)
 
     async def terminate(self):
-        for task in self._auto_push_tasks:
-            task.cancel()
-        if self._auto_push_tasks:
-            await asyncio.gather(*self._auto_push_tasks, return_exceptions=True)
-        self._auto_push_tasks.clear()
+        await self._stop_auto_push_tasks()
         await self.client.close()
         await self.storage.close()
         logger.info("F-API 群用户助手已停止")

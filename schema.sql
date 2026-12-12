@@ -55,7 +55,12 @@ CREATE TABLE IF NOT EXISTS `astrbot_fapi_action_logs` (
 CREATE TABLE IF NOT EXISTS `astrbot_fapi_group_push_targets` (
     `group_id` VARCHAR(191) NOT NULL,
     `unified_msg_origin` VARCHAR(1024) NOT NULL,
+    `availability_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+    `announcement_enabled` TINYINT(1) NOT NULL DEFAULT 1,
     `last_announcement_key` VARCHAR(255) NULL,
+    `last_availability_push_at` DATETIME(6) NULL,
+    `last_announcement_push_at` DATETIME(6) NULL,
+    `last_push_error` VARCHAR(500) NULL,
     `last_seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
