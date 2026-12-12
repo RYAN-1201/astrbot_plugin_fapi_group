@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Iterable
+import re
+from typing import Any
 
 
 def md_escape(value: Any) -> str:
@@ -159,21 +160,68 @@ def render_subscriptions(sender_name: str, data: Any) -> str:
         lines.append("当前没有有效订阅。")
         return "\n".join(lines)
     for index, item in enumerate(items[:3], 1):
-        plan = first(item, "plan_name", "name", "plan", "title", default=f"订阅 {index}")
+        plan_data = item.get("plan") if isinstance(item.get("plan"), dict) else {}
+        plan = first(item, "plan_name", "product_name", "name", "title")
+        if plan is None:
+            plan = first(plan_data, "name", "product_name", "title", default=f"订阅 {index}")
         status = first(item, "status", default="unknown")
         expires = first(item, "expires_at", "end_at", "end_time", "valid_until")
-        used = first(item, "used", "used_quota", "usage", "consumed", default=0)
-        total = first(item, "quota", "total_quota", "limit", "amount", default=0)
+        used = first(
+            item,
+            "used",
+            "used_quota",
+            "usage",
+            "consumed",
+            "used_usd",
+            "total_used_usd",
+            "total_usage_usd",
+        )
+        total = first(item, "quota", "total_quota", "limit", "amount", "total_limit_usd")
+        if total is None:
+            total = first(plan_data, "total_limit_usd")
+        daily = first(item, "daily_limit_usd")
+        if daily is None:
+            daily = first(plan_data, "daily_limit_usd")
+        weekly = first(item, "weekly_limit_usd")
+        if weekly is None:
+            weekly = first(plan_data, "weekly_limit_usd")
+        monthly = first(item, "monthly_limit_usd")
+        if monthly is None:
+            monthly = first(plan_data, "monthly_limit_usd")
         lines.extend(
             [
                 f"## {index}. {md_escape(plan)}",
                 f"状态：{md_escape(status)}",
                 f"到期：{md_escape(_format_time(expires))}",
-                f"额度：{money(used)} / {money(total)}",
-                "",
             ]
         )
+        if total is not None:
+            if used is not None:
+                lines.append(f"总额度：{money(used)} / {money(total)}")
+            else:
+                lines.append(f"总额度：{money(total)}")
+        if monthly is not None:
+            lines.append(f"每月额度：{money(monthly)}")
+        if weekly is not None:
+            lines.append(f"每周额度：{money(weekly)}")
+        if daily is not None:
+            lines.append(f"每日额度：{money(daily)}")
+        if total is None and monthly is None and weekly is None and daily is None:
+            lines.append("额度：以套餐配置为准")
+        lines.append("")
     return "\n".join(lines).rstrip()
+
+
+def _markdown_excerpt(value: Any, limit: int = 100) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"(^|\s)#{1,6}\s*", r"\1", text)
+    text = re.sub(r"[*_`~>|]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
 
 
 def render_announcements(data: Any) -> str:
@@ -184,10 +232,7 @@ def render_announcements(data: Any) -> str:
         return "\n".join(lines)
     for index, item in enumerate(items[:5], 1):
         title = first(item, "title", "name", default=f"公告 {index}")
-        content = str(first(item, "content", "summary", "body", default="")).strip()
-        content = content.replace("\r", " ").replace("\n", " ")
-        if len(content) > 100:
-            content = content[:100] + "…"
+        content = _markdown_excerpt(first(item, "content", "summary", "body", default=""))
         created = first(item, "published_at", "created_at", "updated_at", default="")
         lines.append(f"## {index}. {md_escape(title)}")
         if created:
@@ -198,64 +243,69 @@ def render_announcements(data: Any) -> str:
     return "\n".join(lines).rstrip()
 
 
-def render_pricing(data: Any) -> str:
+def render_group_rates(sender_name: str, data: Any) -> str:
     items = list_items(data)
-    lines = ["# 💵 模型价格", ""]
+    lines = ["# 💵 我的分组倍率", "", user_label(sender_name), ""]
     if not items:
-        lines.append("暂时没有可展示的价格数据。")
+        lines.append("暂时没有可展示的分组。")
         return "\n".join(lines)
-    lines.extend(["| 模型 | 输入 | 输出 |", "|---|---:|---:|"])
-    for item in items[:8]:
-        name = first(item, "model", "model_name", "name", "id", default="未知模型")
-        input_price = first(item, "input_price", "prompt_price", "input", default=0)
-        output_price = first(item, "output_price", "completion_price", "output", default=0)
-        lines.append(
-            f"| {md_escape(name)} | {money(input_price)} | {money(output_price)} |"
-        )
-    lines.extend(["", "> 价格单位以网站后台返回的数据为准。"])
+    lines.extend(["| 分组 | 当前倍率 |", "|---|---:|"])
+    for item in items:
+        name = first(item, "name", default="未知分组")
+        rate = as_float(first(item, "rate_multiplier", default=0))
+        marker = " · 个性" if bool(item.get("customized")) else ""
+        lines.append(f"| {md_escape(name)} | **{rate:g}x**{marker} |")
+    lines.extend(["", "> 标记“个性”的倍率是当前账号的专属覆盖。"])
     return "\n".join(lines)
 
 
-def _walk_dicts(value: Any) -> Iterable[dict[str, Any]]:
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _walk_dicts(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _walk_dicts(child)
-
-
 def render_service_status(data: Any) -> str:
-    healthy = 0
-    degraded = 0
-    unavailable = 0
-    for item in _walk_dicts(data):
-        raw = str(first(item, "status", "state", "health", default="")).lower()
-        if raw in {"healthy", "available", "active", "ok", "normal", "up"}:
-            healthy += 1
-        elif raw in {"degraded", "warning", "partial", "busy", "rate_limited"}:
-            degraded += 1
-        elif raw in {"down", "unavailable", "disabled", "error", "failed", "offline"}:
-            unavailable += 1
-    total = healthy + degraded + unavailable
-    if unavailable:
-        overall = "🟠 部分服务异常"
-    elif degraded:
-        overall = "🟡 部分服务繁忙"
-    elif healthy:
-        overall = "🟢 服务正常"
+    payload = data if isinstance(data, dict) else {}
+    group_map = payload.get("group") if isinstance(payload.get("group"), dict) else {}
+    groups = [item for item in group_map.values() if isinstance(item, dict)]
+    groups.sort(key=lambda item: as_int(item.get("group_id")))
+    lines = ["# 🟢 渠道状态", ""]
+    if not groups:
+        lines.append("暂时没有可展示的渠道可用性数据。")
+        return "\n".join(lines)
+
+    normal = 0
+    partial = 0
+    failed = 0
+    rows: list[tuple[str, str, int, int]] = []
+    for item in groups:
+        name = str(item.get("group_name") or f"分组 {item.get('group_id', '')}")
+        available = as_int(item.get("available_count"))
+        total = as_int(item.get("total_providers"))
+        errors = as_int(item.get("error_count"))
+        limited = as_int(item.get("rate_limit_count"))
+        if total > 0 and available >= total and errors == 0 and limited == 0:
+            state = "🟢 正常"
+            normal += 1
+        elif available > 0:
+            state = "🟡 部分可用"
+            partial += 1
+        else:
+            state = "🔴 异常"
+            failed += 1
+        rows.append((name, state, available, total))
+
+    if failed:
+        overall = "🔴 存在异常分组"
+    elif partial:
+        overall = "🟡 部分分组可用"
     else:
-        overall = "🟢 服务状态已更新"
-    lines = ["# 🟢 服务状态", "", f"整体状态：**{overall}**"]
-    if total:
-        lines.extend(
-            [
-                "",
-                f"正常节点：{healthy}",
-                f"繁忙节点：{degraded}",
-                f"异常节点：{unavailable}",
-            ]
-        )
+        overall = "🟢 全部分组正常"
+    lines.extend(
+        [
+            f"整体状态：**{overall}**",
+            f"分组数量：{len(groups)}（正常 {normal} / 部分可用 {partial} / 异常 {failed}）",
+            "",
+            "| 分组 | 状态 | 可用渠道 |",
+            "|---|---|---:|",
+        ]
+    )
+    for name, state, available, total in rows:
+        lines.append(f"| {md_escape(name)} | {state} | {available}/{total} |")
     return "\n".join(lines)
 

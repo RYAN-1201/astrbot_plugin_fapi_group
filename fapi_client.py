@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -32,6 +34,9 @@ class FApiClient:
         self.admin_api_key = admin_api_key.strip()
         self.timeout = max(3, min(int(timeout), 60))
         self._session: aiohttp.ClientSession | None = None
+        self._group_rate_catalog: list[dict[str, Any]] = []
+        self._group_rate_catalog_at = 0.0
+        self._group_rate_cache_seconds = 60.0
 
     @property
     def has_admin_api(self) -> bool:
@@ -76,38 +81,52 @@ class FApiClient:
 
         session = await self._get_session()
         url = f"{self.base_url}{prefix}{path}"
-        try:
-            async with session.request(
-                method,
-                url,
-                headers=headers,
-                params=params,
-                json=json,
-            ) as response:
-                try:
-                    body = await response.json(content_type=None)
-                except Exception:
-                    body = {}
-                if 200 <= response.status < 300 and (
-                    not isinstance(body, dict) or body.get("code", 0) == 0
-                ):
-                    if isinstance(body, dict) and "data" in body:
-                        return body["data"]
-                    return body
+        attempts = 3 if method.upper() == "GET" else 1
+        retry_statuses = {429, 500, 502, 503, 504}
+        for attempt in range(attempts):
+            try:
+                async with session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json,
+                ) as response:
+                    try:
+                        body = await response.json(content_type=None)
+                    except Exception:
+                        body = {}
+                    if 200 <= response.status < 300 and (
+                        not isinstance(body, dict) or body.get("code", 0) == 0
+                    ):
+                        if isinstance(body, dict) and "data" in body:
+                            return body["data"]
+                        return body
 
-                if isinstance(body, dict):
-                    message = str(body.get("message") or "接口请求失败")
-                    reason = str(body.get("reason") or "")
-                else:
-                    message = "接口请求失败"
-                    reason = ""
-                raise FApiError(message, reason, response.status)
-        except FApiError:
-            raise
-        except TimeoutError as exc:
-            raise FApiError("接口响应超时，请稍后重试", "TIMEOUT") from exc
-        except aiohttp.ClientError as exc:
-            raise FApiError("暂时无法连接账号服务，请稍后重试", "NETWORK_ERROR") from exc
+                    if isinstance(body, dict):
+                        message = str(body.get("message") or "接口请求失败")
+                        reason = str(body.get("reason") or "")
+                    else:
+                        message = "接口请求失败"
+                        reason = ""
+                    if attempt + 1 < attempts and response.status in retry_statuses:
+                        await asyncio.sleep(0.4 * (2**attempt))
+                        continue
+                    raise FApiError(message, reason, response.status)
+            except FApiError:
+                raise
+            except TimeoutError as exc:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.4 * (2**attempt))
+                    continue
+                raise FApiError("接口响应超时，请稍后重试", "TIMEOUT") from exc
+            except aiohttp.ClientError as exc:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.4 * (2**attempt))
+                    continue
+                raise FApiError("暂时无法连接账号服务，请稍后重试", "NETWORK_ERROR") from exc
+
+        raise FApiError("接口请求失败", "RETRY_EXHAUSTED")
 
     async def bind(self, qq: str, code: str) -> dict[str, Any]:
         data = await self._request(
@@ -146,11 +165,72 @@ class FApiClient:
             "GET",
             "/announcements",
             admin=True,
-            params={"page": 1, "page_size": 5, "sort": "created_at", "order": "desc"},
+            params={"page": 1, "page_size": 5, "sort_by": "created_at", "sort_order": "desc"},
         )
 
-    async def get_pricing(self) -> Any:
-        return await self._request("GET", "/pricing/defaults", admin=True)
+    async def get_user_group_rates(self, user_id: int) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if not self._group_rate_catalog or now - self._group_rate_catalog_at >= self._group_rate_cache_seconds:
+            groups_data = await self._request("GET", "/groups/all", admin=True)
+            groups = groups_data if isinstance(groups_data, list) else []
+            active_groups = [
+                group
+                for group in groups
+                if isinstance(group, dict) and str(group.get("status") or "active") == "active"
+            ]
+            semaphore = asyncio.Semaphore(4)
+
+            async def load_group(group: dict[str, Any]) -> dict[str, Any]:
+                group_id = int(group.get("id") or 0)
+                overrides: list[dict[str, Any]] = []
+                if group_id > 0:
+                    try:
+                        async with semaphore:
+                            response = await self._request(
+                                "GET",
+                                f"/groups/{group_id}/rate-multipliers",
+                                admin=True,
+                            )
+                        if isinstance(response, list):
+                            overrides = [entry for entry in response if isinstance(entry, dict)]
+                    except FApiError:
+                        overrides = []
+                return {
+                    "id": group_id,
+                    "name": str(group.get("name") or f"分组 {group_id}"),
+                    "default_rate_multiplier": float(group.get("rate_multiplier") or 0),
+                    "sort_order": int(group.get("sort_order") or 0),
+                    "overrides": overrides,
+                }
+
+            catalog = await asyncio.gather(*(load_group(group) for group in active_groups))
+            self._group_rate_catalog = sorted(catalog, key=lambda item: (item["sort_order"], item["id"]))
+            self._group_rate_catalog_at = time.monotonic()
+
+        result: list[dict[str, Any]] = []
+        for group in self._group_rate_catalog:
+            effective_rate = float(group["default_rate_multiplier"])
+            customized = False
+            for entry in group["overrides"]:
+                try:
+                    matched = int(entry.get("user_id") or 0) == user_id
+                except (TypeError, ValueError):
+                    matched = False
+                if matched:
+                    effective_rate = float(entry.get("rate_multiplier") or 0)
+                    customized = True
+                    break
+            result.append(
+                {
+                    "id": group["id"],
+                    "name": group["name"],
+                    "rate_multiplier": effective_rate,
+                    "default_rate_multiplier": group["default_rate_multiplier"],
+                    "customized": customized,
+                    "sort_order": group["sort_order"],
+                }
+            )
+        return result
 
     async def get_service_status(self) -> Any:
         return await self._request("GET", "/ops/provider-availability", admin=True)

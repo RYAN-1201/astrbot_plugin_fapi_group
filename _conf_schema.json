@@ -101,7 +101,12 @@
   "show_exact_balance": {
     "description": "在群内显示精确余额",
     "type": "bool",
-    "default": true
+    "default": false
+  },
+  "button_cooldown_seconds": {
+    "description": "同一用户同一按钮防连点时间（秒）",
+    "type": "float",
+    "default": 2.0
   },
   "low_balance_threshold": {
     "description": "低余额提示阈值（美元）",

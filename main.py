@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -11,13 +12,12 @@ import astrbot.api.message_components as Comp
 from .database import DatabaseError, MySQLStorage, UserPreferences
 from .fapi_client import FApiClient, FApiError
 from .renderers import (
-    mask_name,
     md_escape,
     money,
     render_account,
     render_announcements,
     render_balance,
-    render_pricing,
+    render_group_rates,
     render_service_status,
     render_subscriptions,
     render_usage,
@@ -35,10 +35,12 @@ class FApiGroupPlugin(Star):
         self.website_url = str(config.get("website_url", "https://www.f-api.site")).rstrip("/")
         self.enable_markdown = bool(config.get("enable_markdown", True))
         self.enable_buttons = bool(config.get("enable_buttons", True))
-        self.show_exact_balance = bool(config.get("show_exact_balance", True))
+        self.show_exact_balance = bool(config.get("show_exact_balance", False))
         self.low_balance_threshold = float(config.get("low_balance_threshold", 3.0))
         self.confirm_seconds = int(config.get("unbind_confirm_seconds", 60))
+        self.button_cooldown_seconds = max(float(config.get("button_cooldown_seconds", 2.0)), 0.0)
         self.help_text = str(config.get("help_text", "")).strip()
+        self._button_clicks: dict[tuple[str, str, str], float] = {}
         self.client = FApiClient(
             base_url=str(config.get("api_base_url", "https://www.f-api.site")),
             qq_bot_token=str(config.get("qq_bot_token", "")),
@@ -113,14 +115,53 @@ class FApiGroupPlugin(Star):
         fallback = " | ".join(getattr(button, "label", "按钮") for button in buttons)
         return Comp.ActionRow(buttons=list(buttons), fallback_text=fallback)
 
+    def _accept_button(self, event: AstrMessageEvent, action: str) -> bool:
+        """拦截 QQ 客户端重复上报或用户连点同一按钮。"""
+        if self.button_cooldown_seconds <= 0:
+            return True
+        now = time.monotonic()
+        key = (self._group_id(event), self._sender_id(event), action)
+        previous = self._button_clicks.get(key, 0.0)
+        if now - previous < self.button_cooldown_seconds:
+            return False
+        self._button_clicks[key] = now
+        if len(self._button_clicks) > 2000:
+            cutoff = now - max(self.button_cooldown_seconds * 4, 30.0)
+            self._button_clicks = {
+                click_key: clicked_at
+                for click_key, clicked_at in self._button_clicks.items()
+                if clicked_at >= cutoff
+            }
+        return True
+
     def _result(self, event: AstrMessageEvent, markdown: str, rows: list[Any] | None = None):
         chain: list[Any] = [Comp.Plain(markdown)]
         if rows and self._buttons_supported():
+            owner_id = self._sender_id(event)
+            for row in rows:
+                for button in getattr(row, "buttons", []) or []:
+                    action = getattr(button, "action", None)
+                    data = getattr(action, "data", None)
+                    if isinstance(data, dict):
+                        data["owner_id"] = owner_id
             chain.extend(rows)
         result = event.chain_result(chain)
         if self.enable_markdown and hasattr(result, "use_markdown"):
             result.use_markdown(True)
         return result
+
+    def _button_belongs_to_sender(self, event: AstrMessageEvent) -> bool:
+        message_obj = getattr(event, "message_obj", None)
+        components = getattr(message_obj, "message", None) or []
+        for component in components:
+            if component.__class__.__name__ != "ButtonInteraction":
+                continue
+            data = getattr(component, "data", None)
+            if not isinstance(data, dict):
+                return True
+            owner_id = str(data.get("owner_id") or "")
+            return not owner_id or owner_id == self._sender_id(event)
+        return True
 
     def _menu_rows(self) -> list[Any]:
         if not self._buttons_supported():
@@ -139,10 +180,10 @@ class FApiGroupPlugin(Star):
                         self._custom_button("📦 我的订阅", "fapi_subscription"),
                     ),
                     self._row(
-                        self._custom_button("💵 模型价格", "fapi_pricing"),
+                        self._custom_button("💵 分组倍率", "fapi_pricing"),
                         self._custom_button("📢 平台公告", "fapi_announcements"),
                     ),
-                    self._row(self._custom_button("🟢 服务状态", "fapi_status")),
+                    self._row(self._custom_button("🟢 渠道状态", "fapi_status")),
                 ]
             )
         rows.append(
@@ -157,6 +198,12 @@ class FApiGroupPlugin(Star):
         if isinstance(error, DatabaseError):
             return "用户数据服务暂时不可用，请联系群管理员检查远程 MySQL。"
         assert isinstance(error, FApiError)
+        logger.warning(
+            "F-API 请求失败: status=%s reason=%s message=%s",
+            error.status,
+            error.reason or "-",
+            error.message,
+        )
         if error.reason == "QQ_NOT_BOUND":
             return "当前 QQ 还没有绑定网站账号。请先在网站个人资料页生成绑定码，然后在群内发送：`/绑定 绑定码`。"
         if error.reason in {"QQ_BOT_UNAUTHORIZED", "QQ_BOT_TOKEN_NOT_CONFIGURED", "ADMIN_API_NOT_CONFIGURED"}:
@@ -284,12 +331,18 @@ class FApiGroupPlugin(Star):
 
     async def _pricing_result(self, event: AstrMessageEvent):
         try:
-            self.storage.ensure_ready()
-            text = render_pricing(await self.client.get_pricing())
+            user = await self._bound_user(event)
+            text = render_group_rates(
+                self._sender_name(event),
+                await self.client.get_user_group_rates(int(user["user_id"])),
+            )
             await self._log_action(event, "pricing", True)
+        except (KeyError, TypeError, ValueError):
+            await self._log_action(event, "pricing", False, "INVALID_USER_DATA")
+            text = "# 💵 我的分组倍率\n\n账号数据不完整，请稍后重试。"
         except (FApiError, DatabaseError) as exc:
             await self._log_action(event, "pricing", False, getattr(exc, "reason", type(exc).__name__))
-            text = f"# 💵 模型价格\n\n{self._friendly_error(exc)}"
+            text = f"# 💵 我的分组倍率\n\n{self._friendly_error(exc)}"
         return self._result(event, text, self._back_refresh_rows("fapi_pricing"))
 
     async def _status_result(self, event: AstrMessageEvent):
@@ -299,7 +352,7 @@ class FApiGroupPlugin(Star):
             await self._log_action(event, "status", True)
         except (FApiError, DatabaseError) as exc:
             await self._log_action(event, "status", False, getattr(exc, "reason", type(exc).__name__))
-            text = f"# 🟢 服务状态\n\n{self._friendly_error(exc)}"
+            text = f"# 🟢 渠道状态\n\n{self._friendly_error(exc)}"
         return self._result(event, text, self._back_refresh_rows("fapi_status"))
 
     def _back_refresh_rows(self, refresh_action: str) -> list[Any]:
@@ -313,19 +366,7 @@ class FApiGroupPlugin(Star):
         ]
 
     def _menu_text(self) -> str:
-        commands = [
-            "`/账号`  查询绑定状态",
-            "`/余额`  查询账户余额",
-            "`/用量`  查询本月用量",
-            "`/订阅`  查询当前订阅",
-            "`/价格`  查询模型价格",
-            "`/公告`  查看平台公告",
-            "`/状态`  查看整体服务状态",
-            "`/余额模式 精确|状态`  设置群内余额显示",
-            "`/余额阈值 金额`  设置低余额阈值",
-            "`/解绑`  解除账号绑定",
-        ]
-        return "\n".join(["# 🤖 F-API 用户中心", "", "请选择功能，或发送群指令：", "", *commands])
+        return "# 🤖 F-API 用户中心"
 
     @filter.command("菜单", alias={"menu", "fapi"})
     @filter.event_message_type(GROUP_MESSAGE)
@@ -364,36 +405,16 @@ class FApiGroupPlugin(Star):
                 self._group_id(event),
                 data,
             )
-            preferences = await self._preferences(event)
-            account = mask_name(data.get("username") or data.get("email"))
-            balance = float(data.get("balance") or 0)
-            if preferences.show_exact_balance:
-                balance_display = money(balance)
-            elif balance <= 0:
-                balance_display = "余额已用完"
-            elif balance < preferences.low_balance_threshold:
-                balance_display = "余额偏低"
-            else:
-                balance_display = "余额充足"
             text = "\n".join(
                 [
                     "# ✅ 账号绑定成功",
                     "",
                     user_label(self._sender_name(event)),
                     "",
-                    f"账号：{md_escape(account)}",
-                    "状态：正常" if data.get("status") == "active" else "状态：已绑定",
-                    f"当前余额：**{balance_display}**",
+                    "绑定已生效，请选择功能。",
                 ]
             )
-            rows = []
-            if self._buttons_supported():
-                rows = [
-                    self._row(
-                        self._custom_button("💰 查询余额", "fapi_balance", "primary"),
-                        self._custom_button("🏠 返回菜单", "fapi_menu"),
-                    )
-                ]
+            rows = self._menu_rows()
             await self._log_action(event, "bind", True)
             yield self._result(event, text, rows)
         except (FApiError, DatabaseError) as exc:
@@ -430,13 +451,13 @@ class FApiGroupPlugin(Star):
         """查看平台公告。"""
         yield await self._announcements_result(event)
 
-    @filter.command("价格", alias={"模型价格", "pricing"})
+    @filter.command("价格", alias={"倍率", "分组倍率", "模型价格", "pricing"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def pricing(self, event: AstrMessageEvent):
         """查看模型价格。"""
         yield await self._pricing_result(event)
 
-    @filter.command("状态", alias={"服务状态", "status"})
+    @filter.command("状态", alias={"渠道状态", "服务状态", "status"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def status(self, event: AstrMessageEvent):
         """查看平台整体服务状态。"""
@@ -601,66 +622,88 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_menu(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_menu"):
+            return
         yield self._result(event, self._menu_text(), self._menu_rows())
 
     @filter.button_action("fapi_account")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_account(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_account"):
+            return
         yield await self._account_result(event)
 
     @filter.button_action("fapi_balance")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_balance(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_balance"):
+            return
         yield await self._balance_result(event)
 
     @filter.button_action("fapi_usage")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_usage(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_usage"):
+            return
         yield await self._usage_result(event)
 
     @filter.button_action("fapi_subscription")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_subscription(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_subscription"):
+            return
         yield await self._subscription_result(event)
 
     @filter.button_action("fapi_announcements")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_announcements(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_announcements"):
+            return
         yield await self._announcements_result(event)
 
     @filter.button_action("fapi_pricing")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_pricing(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_pricing"):
+            return
         yield await self._pricing_result(event)
 
     @filter.button_action("fapi_status")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_status(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_status"):
+            return
         yield await self._status_result(event)
 
     @filter.button_action("fapi_unbind")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_unbind(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_unbind"):
+            return
         yield await self._start_unbind_result(event)
 
     @filter.button_action("fapi_unbind_confirm")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_unbind_confirm(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_unbind_confirm"):
+            return
         yield await self._confirm_unbind_result(event)
 
     @filter.button_action("fapi_unbind_cancel")
     @filter.event_message_type(GROUP_MESSAGE)
     async def button_unbind_cancel(self, event: AstrMessageEvent):
         event.stop_event()
+        if not self._button_belongs_to_sender(event) or not self._accept_button(event, "fapi_unbind_cancel"):
+            return
         yield await self._cancel_unbind_result(event)
 
     async def terminate(self):

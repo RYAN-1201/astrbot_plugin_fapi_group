@@ -5,6 +5,8 @@ from renderers import (
     mask_id,
     mask_name,
     render_balance,
+    render_group_rates,
+    render_service_status,
     render_subscriptions,
     render_usage,
 )
@@ -41,6 +43,82 @@ class RendererTests(unittest.TestCase):
         )
         self.assertIn("Pro", text)
         self.assertIn("$25.00 / $100.00", text)
+
+    def test_subscriptions_nested_plan(self):
+        text = render_subscriptions(
+            "用户",
+            {
+                "items": [
+                    {
+                        "plan": {
+                            "id": 8,
+                            "name": "生图体验年卡",
+                            "daily_limit_usd": 10,
+                            "total_limit_usd": None,
+                        },
+                        "status": "active",
+                        "expires_at": "2027-11-19T00:00:00+08:00",
+                    },
+                    {
+                        "plan": {
+                            "id": 5,
+                            "name": "个人开发者月卡",
+                            "total_limit_usd": 120,
+                        },
+                        "status": "active",
+                        "expires_at": "2026-12-18T00:00:00+08:00",
+                    },
+                ]
+            },
+        )
+        self.assertIn("生图体验年卡", text)
+        self.assertIn("每日额度：$10.00", text)
+        self.assertIn("个人开发者月卡", text)
+        self.assertIn("总额度：$120.00", text)
+        self.assertNotIn("{'id':", text)
+
+    def test_group_rates(self):
+        text = render_group_rates(
+            "用户",
+            [
+                {"name": "GPT--特惠组", "rate_multiplier": 0.05, "customized": False},
+                {"name": "GPT--稳定组", "rate_multiplier": 0.08, "customized": True},
+            ],
+        )
+        self.assertIn("GPT--特惠组", text)
+        self.assertIn("0.05x", text)
+        self.assertIn("0.08x", text)
+        self.assertIn("个性", text)
+
+    def test_group_availability(self):
+        text = render_service_status(
+            {
+                "group": {
+                    "12": {
+                        "group_id": 12,
+                        "group_name": "GPT--特惠组",
+                        "available_count": 1,
+                        "error_count": 0,
+                        "rate_limit_count": 0,
+                        "total_providers": 1,
+                    },
+                    "33": {
+                        "group_id": 33,
+                        "group_name": "GPT--生图组",
+                        "available_count": 1,
+                        "error_count": 0,
+                        "rate_limit_count": 0,
+                        "total_providers": 2,
+                    },
+                }
+            }
+        )
+        self.assertIn("渠道状态", text)
+        self.assertIn("GPT--特惠组", text)
+        self.assertIn("🟢 正常", text)
+        self.assertIn("GPT--生图组", text)
+        self.assertIn("🟡 部分可用", text)
+        self.assertIn("1/2", text)
 
 
 class DatabaseTests(unittest.TestCase):
