@@ -1,0 +1,670 @@
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star
+import astrbot.api.message_components as Comp
+
+from .database import DatabaseError, MySQLStorage, UserPreferences
+from .fapi_client import FApiClient, FApiError
+from .renderers import (
+    mask_name,
+    md_escape,
+    money,
+    render_account,
+    render_announcements,
+    render_balance,
+    render_pricing,
+    render_service_status,
+    render_subscriptions,
+    render_usage,
+    user_label,
+)
+
+
+GROUP_MESSAGE = filter.EventMessageType.GROUP_MESSAGE
+
+
+class FApiGroupPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.config = config
+        self.website_url = str(config.get("website_url", "https://www.f-api.site")).rstrip("/")
+        self.enable_markdown = bool(config.get("enable_markdown", True))
+        self.enable_buttons = bool(config.get("enable_buttons", True))
+        self.show_exact_balance = bool(config.get("show_exact_balance", True))
+        self.low_balance_threshold = float(config.get("low_balance_threshold", 3.0))
+        self.confirm_seconds = int(config.get("unbind_confirm_seconds", 60))
+        self.help_text = str(config.get("help_text", "")).strip()
+        self.client = FApiClient(
+            base_url=str(config.get("api_base_url", "https://www.f-api.site")),
+            qq_bot_token=str(config.get("qq_bot_token", "")),
+            admin_api_key=str(config.get("admin_api_key", "")),
+            timeout=int(config.get("request_timeout", 10)),
+        )
+        self.storage = MySQLStorage(config)
+
+    async def initialize(self):
+        try:
+            await self.storage.initialize()
+            logger.info(
+                "F-API 群用户助手已连接远程 MySQL: %s:%s/%s",
+                self.storage.host,
+                self.storage.port,
+                self.storage.database,
+            )
+        except DatabaseError as exc:
+            logger.error("F-API 群用户助手 MySQL 初始化失败: %s", exc)
+
+    def _sender_id(self, event: AstrMessageEvent) -> str:
+        return str(event.get_sender_id())
+
+    def _sender_name(self, event: AstrMessageEvent) -> str:
+        return str(event.get_sender_name() or "用户")
+
+    def _group_id(self, event: AstrMessageEvent) -> str:
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            value = getter()
+            if value is not None:
+                return str(value)
+        message_obj = getattr(event, "message_obj", None)
+        group_id = getattr(message_obj, "group_id", "")
+        if group_id:
+            return str(group_id)
+        return str(getattr(event, "unified_msg_origin", "") or "")
+
+    def _buttons_supported(self) -> bool:
+        return self.enable_buttons and hasattr(Comp, "Button") and hasattr(Comp, "ActionRow")
+
+    def _custom_button(self, label: str, action: str, style: str = "secondary") -> Any:
+        style_map = {
+            "primary": Comp.Button.Style.PRIMARY,
+            "success": Comp.Button.Style.SUCCESS,
+            "danger": Comp.Button.Style.DANGER,
+            "secondary": Comp.Button.Style.DEFAULT,
+        }
+        return Comp.Button(
+            id=action,
+            label=label,
+            action=Comp.Button.CallbackAction(data={"plugin": "fapi_group"}),
+            style=style_map.get(style, Comp.Button.Style.DEFAULT),
+        )
+
+    def _url_button(self, label: str, url: str, style: str = "secondary") -> Any:
+        style_map = {
+            "primary": Comp.Button.Style.PRIMARY,
+            "success": Comp.Button.Style.SUCCESS,
+            "danger": Comp.Button.Style.DANGER,
+            "secondary": Comp.Button.Style.DEFAULT,
+        }
+        button_id = "fapi_recharge" if "充值" in label else "fapi_website"
+        return Comp.Button(
+            id=button_id,
+            label=label,
+            action=Comp.Button.UrlAction(url=url),
+            style=style_map.get(style, Comp.Button.Style.DEFAULT),
+        )
+
+    def _row(self, *buttons: Any) -> Any:
+        fallback = " | ".join(getattr(button, "label", "按钮") for button in buttons)
+        return Comp.ActionRow(buttons=list(buttons), fallback_text=fallback)
+
+    def _result(self, event: AstrMessageEvent, markdown: str, rows: list[Any] | None = None):
+        chain: list[Any] = [Comp.Plain(markdown)]
+        if rows and self._buttons_supported():
+            chain.extend(rows)
+        result = event.chain_result(chain)
+        if self.enable_markdown and hasattr(result, "use_markdown"):
+            result.use_markdown(True)
+        return result
+
+    def _menu_rows(self) -> list[Any]:
+        if not self._buttons_supported():
+            return []
+        rows = [
+            self._row(
+                self._custom_button("👤 绑定状态", "fapi_account", "primary"),
+                self._custom_button("💰 查询余额", "fapi_balance", "primary"),
+            ),
+        ]
+        if self.client.has_admin_api:
+            rows.extend(
+                [
+                    self._row(
+                        self._custom_button("📊 查询用量", "fapi_usage"),
+                        self._custom_button("📦 我的订阅", "fapi_subscription"),
+                    ),
+                    self._row(
+                        self._custom_button("💵 模型价格", "fapi_pricing"),
+                        self._custom_button("📢 平台公告", "fapi_announcements"),
+                    ),
+                    self._row(self._custom_button("🟢 服务状态", "fapi_status")),
+                ]
+            )
+        rows.append(
+            self._row(
+                self._custom_button("🔓 解除绑定", "fapi_unbind", "danger"),
+                self._url_button("🌐 打开网站", self.website_url),
+            )
+        )
+        return rows
+
+    def _friendly_error(self, error: Exception) -> str:
+        if isinstance(error, DatabaseError):
+            return "用户数据服务暂时不可用，请联系群管理员检查远程 MySQL。"
+        assert isinstance(error, FApiError)
+        if error.reason == "QQ_NOT_BOUND":
+            return "当前 QQ 还没有绑定网站账号。请先在网站个人资料页生成绑定码，然后在群内发送：`/绑定 绑定码`。"
+        if error.reason in {"QQ_BOT_UNAUTHORIZED", "QQ_BOT_TOKEN_NOT_CONFIGURED", "ADMIN_API_NOT_CONFIGURED"}:
+            return "账号服务配置尚未完成，请联系群管理员。"
+        if error.status >= 500 or error.reason in {"TIMEOUT", "NETWORK_ERROR"}:
+            return "账号服务暂时繁忙，请稍后重试。"
+        return md_escape(error.message)
+
+    async def _bound_user(self, event: AstrMessageEvent) -> dict[str, Any]:
+        self.storage.ensure_ready()
+        data = await self.client.get_bound_user(self._sender_id(event))
+        await self.storage.upsert_user(
+            self._sender_id(event),
+            self._group_id(event),
+            data,
+        )
+        return data
+
+    async def _preferences(self, event: AstrMessageEvent) -> UserPreferences:
+        return await self.storage.get_preferences(
+            self._sender_id(event),
+            self._group_id(event),
+            default_exact=self.show_exact_balance,
+            default_threshold=self.low_balance_threshold,
+        )
+
+    async def _log_action(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        success: bool,
+        reason: str = "",
+    ) -> None:
+        try:
+            await self.storage.log_action(
+                self._sender_id(event),
+                self._group_id(event),
+                action,
+                success,
+                reason,
+            )
+        except DatabaseError as exc:
+            logger.warning("记录 F-API 插件操作日志失败: %s", exc)
+
+    async def _account_result(self, event: AstrMessageEvent):
+        try:
+            data = await self._bound_user(event)
+            text = render_account(self._sender_name(event), data, show_balance=False)
+            await self._log_action(event, "account", True)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "account", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 👤 账号状态\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("💰 查询余额", "fapi_balance", "primary"),
+                    self._custom_button("🏠 返回菜单", "fapi_menu"),
+                )
+            ]
+        return self._result(event, text, rows)
+
+    async def _balance_result(self, event: AstrMessageEvent):
+        try:
+            data = await self._bound_user(event)
+            preferences = await self._preferences(event)
+            text = render_balance(
+                self._sender_name(event),
+                data.get("balance"),
+                show_exact=preferences.show_exact_balance,
+                low_threshold=preferences.low_balance_threshold,
+            )
+            await self._log_action(event, "balance", True)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "balance", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 💰 账户余额\n\n{self._friendly_error(exc)}"
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("🔄 刷新余额", "fapi_balance", "primary"),
+                    self._url_button("🌐 前往充值", self.website_url),
+                ),
+                self._row(self._custom_button("🏠 返回菜单", "fapi_menu")),
+            ]
+        return self._result(event, text, rows)
+
+    async def _usage_result(self, event: AstrMessageEvent):
+        try:
+            user = await self._bound_user(event)
+            data = await self.client.get_user_usage(int(user["user_id"]), "month")
+            text = render_usage(self._sender_name(event), data)
+            await self._log_action(event, "usage", True)
+        except (KeyError, TypeError, ValueError):
+            await self._log_action(event, "usage", False, "INVALID_USER_DATA")
+            text = "# 📊 我的用量\n\n账号数据不完整，请稍后重试。"
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "usage", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 📊 我的用量\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, self._back_refresh_rows("fapi_usage"))
+
+    async def _subscription_result(self, event: AstrMessageEvent):
+        try:
+            user = await self._bound_user(event)
+            data = await self.client.get_user_subscriptions(int(user["user_id"]))
+            text = render_subscriptions(self._sender_name(event), data)
+            await self._log_action(event, "subscription", True)
+        except (KeyError, TypeError, ValueError):
+            await self._log_action(event, "subscription", False, "INVALID_USER_DATA")
+            text = "# 📦 我的订阅\n\n账号数据不完整，请稍后重试。"
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "subscription", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 📦 我的订阅\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, self._back_refresh_rows("fapi_subscription"))
+
+    async def _announcements_result(self, event: AstrMessageEvent):
+        try:
+            self.storage.ensure_ready()
+            text = render_announcements(await self.client.get_announcements())
+            await self._log_action(event, "announcements", True)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "announcements", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 📢 平台公告\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, self._back_refresh_rows("fapi_announcements"))
+
+    async def _pricing_result(self, event: AstrMessageEvent):
+        try:
+            self.storage.ensure_ready()
+            text = render_pricing(await self.client.get_pricing())
+            await self._log_action(event, "pricing", True)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "pricing", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 💵 模型价格\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, self._back_refresh_rows("fapi_pricing"))
+
+    async def _status_result(self, event: AstrMessageEvent):
+        try:
+            self.storage.ensure_ready()
+            text = render_service_status(await self.client.get_service_status())
+            await self._log_action(event, "status", True)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "status", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 🟢 服务状态\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, self._back_refresh_rows("fapi_status"))
+
+    def _back_refresh_rows(self, refresh_action: str) -> list[Any]:
+        if not self._buttons_supported():
+            return []
+        return [
+            self._row(
+                self._custom_button("🔄 刷新", refresh_action, "primary"),
+                self._custom_button("🏠 返回菜单", "fapi_menu"),
+            )
+        ]
+
+    def _menu_text(self) -> str:
+        commands = [
+            "`/账号`  查询绑定状态",
+            "`/余额`  查询账户余额",
+            "`/用量`  查询本月用量",
+            "`/订阅`  查询当前订阅",
+            "`/价格`  查询模型价格",
+            "`/公告`  查看平台公告",
+            "`/状态`  查看整体服务状态",
+            "`/余额模式 精确|状态`  设置群内余额显示",
+            "`/余额阈值 金额`  设置低余额阈值",
+            "`/解绑`  解除账号绑定",
+        ]
+        return "\n".join(["# 🤖 F-API 用户中心", "", "请选择功能，或发送群指令：", "", *commands])
+
+    @filter.command("菜单", alias={"menu", "fapi"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def menu(self, event: AstrMessageEvent):
+        """显示 F-API 群用户菜单。"""
+        yield self._result(event, self._menu_text(), self._menu_rows())
+
+    @filter.command("绑定", alias={"bind"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def bind(self, event: AstrMessageEvent, code: str = ""):
+        """绑定网站账号：/绑定 绑定码。"""
+        normalized = re.sub(r"[\s-]+", "", code).upper()
+        if not normalized:
+            text = "\n".join(
+                [
+                    "# 🔗 绑定网站账号",
+                    "",
+                    "请先在网站个人资料页生成绑定码，然后发送：",
+                    "",
+                    "`/绑定 K7M2QX9P`",
+                    "",
+                    "> 绑定码只会提交给网站，机器人回复不会重复显示。",
+                ]
+            )
+            rows = [self._row(self._url_button("🌐 前往网站", self.website_url))] if self._buttons_supported() else []
+            yield self._result(event, text, rows)
+            return
+        if len(normalized) > 32 or not normalized.isalnum():
+            yield self._result(event, "# 🔗 绑定失败\n\n绑定码格式不正确，请重新复制网站生成的绑定命令。")
+            return
+        try:
+            self.storage.ensure_ready()
+            data = await self.client.bind(self._sender_id(event), normalized)
+            await self.storage.upsert_user(
+                self._sender_id(event),
+                self._group_id(event),
+                data,
+            )
+            preferences = await self._preferences(event)
+            account = mask_name(data.get("username") or data.get("email"))
+            balance = float(data.get("balance") or 0)
+            if preferences.show_exact_balance:
+                balance_display = money(balance)
+            elif balance <= 0:
+                balance_display = "余额已用完"
+            elif balance < preferences.low_balance_threshold:
+                balance_display = "余额偏低"
+            else:
+                balance_display = "余额充足"
+            text = "\n".join(
+                [
+                    "# ✅ 账号绑定成功",
+                    "",
+                    user_label(self._sender_name(event)),
+                    "",
+                    f"账号：{md_escape(account)}",
+                    "状态：正常" if data.get("status") == "active" else "状态：已绑定",
+                    f"当前余额：**{balance_display}**",
+                ]
+            )
+            rows = []
+            if self._buttons_supported():
+                rows = [
+                    self._row(
+                        self._custom_button("💰 查询余额", "fapi_balance", "primary"),
+                        self._custom_button("🏠 返回菜单", "fapi_menu"),
+                    )
+                ]
+            await self._log_action(event, "bind", True)
+            yield self._result(event, text, rows)
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "bind", False, getattr(exc, "reason", type(exc).__name__))
+            yield self._result(event, f"# 🔗 绑定失败\n\n{self._friendly_error(exc)}")
+
+    @filter.command("账号", alias={"我的账号", "account"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def account(self, event: AstrMessageEvent):
+        """查询当前 QQ 的绑定状态。"""
+        yield await self._account_result(event)
+
+    @filter.command("余额", alias={"balance"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def balance(self, event: AstrMessageEvent):
+        """查询当前绑定账号余额。"""
+        yield await self._balance_result(event)
+
+    @filter.command("用量", alias={"usage"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def usage(self, event: AstrMessageEvent):
+        """查询当前绑定账号本月用量。"""
+        yield await self._usage_result(event)
+
+    @filter.command("订阅", alias={"subscription"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def subscription(self, event: AstrMessageEvent):
+        """查询当前绑定账号订阅。"""
+        yield await self._subscription_result(event)
+
+    @filter.command("公告", alias={"announcement"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def announcements(self, event: AstrMessageEvent):
+        """查看平台公告。"""
+        yield await self._announcements_result(event)
+
+    @filter.command("价格", alias={"模型价格", "pricing"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def pricing(self, event: AstrMessageEvent):
+        """查看模型价格。"""
+        yield await self._pricing_result(event)
+
+    @filter.command("状态", alias={"服务状态", "status"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def status(self, event: AstrMessageEvent):
+        """查看平台整体服务状态。"""
+        yield await self._status_result(event)
+
+    @filter.command("余额模式")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def balance_mode(self, event: AstrMessageEvent, mode: str = ""):
+        """设置当前用户在当前群的余额显示方式：精确或状态。"""
+        normalized = mode.strip().lower()
+        mode_map = {"精确": "exact", "exact": "exact", "状态": "status", "status": "status"}
+        if normalized not in mode_map:
+            yield self._result(event, "# 💰 余额显示设置\n\n使用：`/余额模式 精确` 或 `/余额模式 状态`")
+            return
+        try:
+            preferences = await self._preferences(event)
+            await self.storage.set_balance_mode(
+                self._sender_id(event),
+                self._group_id(event),
+                mode_map[normalized],
+                preferences.low_balance_threshold,
+            )
+            await self._log_action(event, "balance_mode", True)
+            display = "精确金额" if mode_map[normalized] == "exact" else "余额状态"
+            yield self._result(event, f"# ✅ 设置完成\n\n{user_label(self._sender_name(event))} 在本群查询余额时将显示：**{display}**。")
+        except DatabaseError as exc:
+            await self._log_action(event, "balance_mode", False, type(exc).__name__)
+            yield self._result(event, f"# 💰 余额显示设置\n\n{self._friendly_error(exc)}")
+
+    @filter.command("余额阈值")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def balance_threshold(self, event: AstrMessageEvent, amount: float = -1):
+        """设置当前用户在当前群的低余额提醒阈值。"""
+        if amount < 0 or amount > 1000000:
+            yield self._result(event, "# 💰 余额阈值设置\n\n使用：`/余额阈值 3`，金额范围为 0～1000000。")
+            return
+        try:
+            preferences = await self._preferences(event)
+            await self.storage.set_balance_threshold(
+                self._sender_id(event),
+                self._group_id(event),
+                amount,
+                preferences.show_exact_balance,
+            )
+            await self._log_action(event, "balance_threshold", True)
+            yield self._result(event, f"# ✅ 设置完成\n\n低余额提示阈值已设置为 **{money(amount)}**。")
+        except DatabaseError as exc:
+            await self._log_action(event, "balance_threshold", False, type(exc).__name__)
+            yield self._result(event, f"# 💰 余额阈值设置\n\n{self._friendly_error(exc)}")
+
+    @filter.command("解绑", alias={"unbind"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def unbind(self, event: AstrMessageEvent):
+        """发起解除账号绑定。"""
+        yield await self._start_unbind_result(event)
+
+    async def _start_unbind_result(self, event: AstrMessageEvent):
+        try:
+            await self.storage.create_pending_action(
+                "unbind",
+                self._sender_id(event),
+                self._group_id(event),
+                self.confirm_seconds,
+            )
+            await self._log_action(event, "unbind_start", True)
+        except DatabaseError as exc:
+            await self._log_action(event, "unbind_start", False, type(exc).__name__)
+            return self._result(event, f"# 🔓 解绑操作\n\n{self._friendly_error(exc)}")
+        text = "\n".join(
+            [
+                "# ⚠️ 解除账号绑定",
+                "",
+                user_label(self._sender_name(event)),
+                "",
+                f"请在 {self.confirm_seconds} 秒内确认解除当前 QQ 与网站账号的绑定。",
+            ]
+        )
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._custom_button("确认解绑", "fapi_unbind_confirm", "danger"),
+                    self._custom_button("取消操作", "fapi_unbind_cancel"),
+                )
+            ]
+        else:
+            text += "\n\n当前平台未启用按钮，请使用 `/确认解绑` 或 `/取消解绑`。"
+        return self._result(event, text, rows)
+
+    @filter.command("确认解绑")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def confirm_unbind_command(self, event: AstrMessageEvent):
+        """确认解除账号绑定。"""
+        yield await self._confirm_unbind_result(event)
+
+    @filter.command("取消解绑")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def cancel_unbind_command(self, event: AstrMessageEvent):
+        """取消解除账号绑定。"""
+        yield await self._cancel_unbind_result(event)
+
+    @filter.command("帮助", alias={"help"})
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def help_command(self, event: AstrMessageEvent):
+        """显示 F-API 群助手使用帮助。"""
+        extra = f"\n\n{md_escape(self.help_text)}" if self.help_text else ""
+        text = "\n".join(
+            [
+                "# ❓ 使用帮助",
+                "",
+                "1. 在网站个人资料页生成 QQ 绑定码。",
+                "2. 在群内发送 `/绑定 绑定码`。",
+                "3. 绑定后即可查询余额、用量和订阅。",
+                "4. 每个 QQ 只能绑定一个网站账号。",
+                "5. `/余额模式 精确|状态` 可以设置本群余额显示方式。",
+                "6. `/余额阈值 3` 可以设置低余额提示金额。",
+            ]
+        ) + extra
+        rows = []
+        if self._buttons_supported():
+            rows = [
+                self._row(
+                    self._url_button("🌐 打开网站", self.website_url, "primary"),
+                    self._custom_button("🏠 返回菜单", "fapi_menu"),
+                )
+            ]
+        yield self._result(event, text, rows)
+
+    async def _confirm_unbind_result(self, event: AstrMessageEvent):
+        try:
+            pending = await self.storage.consume_pending_action(
+                "unbind",
+                self._sender_id(event),
+                self._group_id(event),
+            )
+            if not pending:
+                await self._log_action(event, "unbind_confirm", False, "SESSION_EXPIRED")
+                return self._result(event, "# 🔓 解绑操作\n\n确认已过期，或该操作不是由你发起。请重新发送 `/解绑`。")
+            await self.client.unbind(self._sender_id(event))
+            await self.storage.delete_user(self._sender_id(event))
+            await self._log_action(event, "unbind_confirm", True)
+            text = f"# ✅ 已解除绑定\n\n{user_label(self._sender_name(event))} 已解除 QQ 与网站账号的绑定。"
+        except (FApiError, DatabaseError) as exc:
+            await self._log_action(event, "unbind_confirm", False, getattr(exc, "reason", type(exc).__name__))
+            text = f"# 🔓 解绑失败\n\n{self._friendly_error(exc)}"
+        return self._result(event, text, [self._row(self._custom_button("🏠 返回菜单", "fapi_menu"))] if self._buttons_supported() else [])
+
+    async def _cancel_unbind_result(self, event: AstrMessageEvent):
+        try:
+            cancelled = await self.storage.cancel_pending_action(
+                "unbind",
+                self._sender_id(event),
+                self._group_id(event),
+            )
+            await self._log_action(event, "unbind_cancel", cancelled, "" if cancelled else "NO_SESSION")
+        except DatabaseError as exc:
+            return self._result(event, f"# 解绑操作\n\n{self._friendly_error(exc)}")
+        text = "# ✅ 已取消解绑" if cancelled else "# 解绑操作\n\n当前没有等待确认的解绑操作。"
+        return self._result(event, text)
+
+    @filter.button_action("fapi_menu")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_menu(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield self._result(event, self._menu_text(), self._menu_rows())
+
+    @filter.button_action("fapi_account")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_account(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._account_result(event)
+
+    @filter.button_action("fapi_balance")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_balance(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._balance_result(event)
+
+    @filter.button_action("fapi_usage")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_usage(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._usage_result(event)
+
+    @filter.button_action("fapi_subscription")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_subscription(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._subscription_result(event)
+
+    @filter.button_action("fapi_announcements")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_announcements(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._announcements_result(event)
+
+    @filter.button_action("fapi_pricing")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_pricing(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._pricing_result(event)
+
+    @filter.button_action("fapi_status")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_status(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._status_result(event)
+
+    @filter.button_action("fapi_unbind")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_unbind(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._start_unbind_result(event)
+
+    @filter.button_action("fapi_unbind_confirm")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_unbind_confirm(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._confirm_unbind_result(event)
+
+    @filter.button_action("fapi_unbind_cancel")
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def button_unbind_cancel(self, event: AstrMessageEvent):
+        event.stop_event()
+        yield await self._cancel_unbind_result(event)
+
+    async def terminate(self):
+        await self.client.close()
+        await self.storage.close()
+        logger.info("F-API 群用户助手已停止")
+

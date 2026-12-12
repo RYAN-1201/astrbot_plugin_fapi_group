@@ -1,0 +1,140 @@
+# F-API 群用户助手
+
+面向 QQ 官方机器人群聊的 AstrBot 插件。用户可以在群内绑定 F-API 网站账号，并查询自己的余额、用量和订阅。
+
+## 功能
+
+- QQ 与网站账号绑定、查询和解绑
+- 群内余额查询，可选择精确余额或余额状态
+- 当前绑定用户的月度用量查询
+- 当前绑定用户的订阅查询
+- 模型价格、平台公告和整体服务状态
+- QQ Markdown 菜单和交互按钮
+- 远程 MySQL 连接池和自动建表
+- 用户绑定镜像、群级偏好和查询日志持久化
+- 解绑操作按群和用户隔离，并在 MySQL 中保存 60 秒确认会话
+- 所有群聊账号信息自动脱敏
+
+## 安装
+
+将整个目录复制到：
+
+```text
+AstrBot/data/plugins/astrbot_plugin_fapi_group/
+```
+
+在 AstrBot WebUI 插件页面重载插件。
+
+## 配置
+
+必须配置：
+
+- `api_base_url`：例如 `https://www.f-api.site`
+- `website_url`：网站首页或充值页
+- `qq_bot_token`：后台 QQ 机器人设置中生成的 `qqb_` 令牌
+- `mysql_host`：远程 MySQL 地址
+- `mysql_port`：默认 `3306`
+- `mysql_user`：MySQL 用户名
+- `mysql_password`：MySQL 密码
+- `mysql_database`：插件使用的数据库
+- `mysql_ssl`：云数据库要求 TLS 时开启
+
+启用用量、订阅、价格、公告和服务状态时，填写：
+
+- `admin_api_key`：F-API 管理员 API Key
+
+管理员 Key 仅由插件服务端用于只读接口。插件没有用户管理、余额修改、订单操作、上游操作或系统管理命令。
+
+插件账号需要对目标数据库拥有 `CREATE`、`SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限。启动时自动创建：
+
+```text
+astrbot_fapi_users
+astrbot_fapi_preferences
+astrbot_fapi_pending_actions
+astrbot_fapi_action_logs
+```
+
+也可以提前执行 `schema.sql`。修改 `mysql_table_prefix` 时，插件会使用新的表名前缀自动建表。
+
+远程 MySQL 初始化示例：
+
+```sql
+CREATE DATABASE astrbot
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
+
+CREATE USER 'astrbot'@'%' IDENTIFIED BY '替换为强密码';
+
+GRANT CREATE, SELECT, INSERT, UPDATE, DELETE
+    ON astrbot.* TO 'astrbot'@'%';
+
+FLUSH PRIVILEGES;
+```
+
+AstrBot 配置示例：
+
+```text
+mysql_host = mysql.example.com
+mysql_port = 3306
+mysql_user = astrbot
+mysql_password = [数据库密码]
+mysql_database = astrbot
+mysql_table_prefix = astrbot_fapi
+mysql_ssl = true
+```
+
+## 群指令
+
+```text
+/菜单
+/绑定 K7M2QX9P
+/账号
+/余额
+/用量
+/订阅
+/价格
+/公告
+/状态
+/余额模式 精确
+/余额模式 状态
+/余额阈值 3
+/解绑
+/帮助
+```
+
+如果 QQ 交互按钮不可用，解绑可以使用：
+
+```text
+/解绑
+/确认解绑
+```
+
+## 接口
+
+绑定功能调用：
+
+```text
+POST   /api/v1/qq-bot/bind
+GET    /api/v1/qq-bot/users/{openid}
+DELETE /api/v1/qq-bot/users/{openid}
+```
+
+扩展只读查询调用：
+
+```text
+GET /api/v1/admin/users/{user_id}/usage
+GET /api/v1/admin/users/{user_id}/subscriptions
+GET /api/v1/admin/pricing/defaults
+GET /api/v1/admin/announcements
+GET /api/v1/admin/ops/provider-availability
+```
+
+## MySQL 数据职责
+
+- `users`：保存 F-API 绑定结果的本地镜像和最后访问群。
+- `preferences`：按 `openid + group_id` 保存余额显示模式和低余额阈值。
+- `pending_actions`：保存解绑确认会话，AstrBot 重载后仍然有效，过期自动清理。
+- `action_logs`：保存用户查询动作、成功状态和错误原因，默认保留 30 天。
+
+F-API 仍然是绑定关系、余额、用量和订阅的主数据源。MySQL 镜像不会覆盖 F-API 数据。
+

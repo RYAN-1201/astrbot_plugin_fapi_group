@@ -1,0 +1,122 @@
+{
+  "api_base_url": {
+    "description": "F-API 站点地址",
+    "type": "string",
+    "default": "https://www.f-api.site",
+    "hint": "不要填写 /api/v1 后缀"
+  },
+  "website_url": {
+    "description": "网站入口地址",
+    "type": "string",
+    "default": "https://www.f-api.site"
+  },
+  "mysql_host": {
+    "description": "远程 MySQL 主机",
+    "type": "string",
+    "default": "127.0.0.1"
+  },
+  "mysql_port": {
+    "description": "远程 MySQL 端口",
+    "type": "int",
+    "default": 3306
+  },
+  "mysql_user": {
+    "description": "MySQL 用户名",
+    "type": "string",
+    "default": "astrbot"
+  },
+  "mysql_password": {
+    "description": "MySQL 密码",
+    "type": "string",
+    "default": ""
+  },
+  "mysql_database": {
+    "description": "MySQL 数据库名",
+    "type": "string",
+    "default": "astrbot"
+  },
+  "mysql_table_prefix": {
+    "description": "MySQL 表前缀",
+    "type": "string",
+    "default": "astrbot_fapi",
+    "hint": "插件会自动创建 users、preferences、pending_actions、action_logs 四张表"
+  },
+  "mysql_charset": {
+    "description": "MySQL 字符集",
+    "type": "string",
+    "default": "utf8mb4"
+  },
+  "mysql_ssl": {
+    "description": "使用 TLS 连接远程 MySQL",
+    "type": "bool",
+    "default": false
+  },
+  "mysql_pool_min": {
+    "description": "MySQL 连接池最小连接数",
+    "type": "int",
+    "default": 1
+  },
+  "mysql_pool_max": {
+    "description": "MySQL 连接池最大连接数",
+    "type": "int",
+    "default": 5
+  },
+  "mysql_connect_timeout": {
+    "description": "MySQL 连接超时时间（秒）",
+    "type": "int",
+    "default": 10
+  },
+  "mysql_log_retention_days": {
+    "description": "查询日志保留天数",
+    "type": "int",
+    "default": 30
+  },
+  "qq_bot_token": {
+    "description": "QQ 机器人绑定令牌",
+    "type": "string",
+    "default": "",
+    "hint": "后台 系统设置 → QQ机器人 中生成的 qqb_ 开头令牌"
+  },
+  "admin_api_key": {
+    "description": "管理员 API Key（仅用于用户只读查询）",
+    "type": "string",
+    "default": "",
+    "hint": "用于查询当前绑定用户的用量、订阅、公告、价格和整体服务状态"
+  },
+  "request_timeout": {
+    "description": "接口超时时间（秒）",
+    "type": "int",
+    "default": 10
+  },
+  "enable_markdown": {
+    "description": "启用 QQ Markdown",
+    "type": "bool",
+    "default": true
+  },
+  "enable_buttons": {
+    "description": "启用交互按钮",
+    "type": "bool",
+    "default": true
+  },
+  "show_exact_balance": {
+    "description": "在群内显示精确余额",
+    "type": "bool",
+    "default": true
+  },
+  "low_balance_threshold": {
+    "description": "低余额提示阈值（美元）",
+    "type": "float",
+    "default": 3.0
+  },
+  "unbind_confirm_seconds": {
+    "description": "解绑确认有效时间（秒）",
+    "type": "int",
+    "default": 60
+  },
+  "help_text": {
+    "description": "群内帮助补充内容",
+    "type": "text",
+    "default": "绑定码请先在网站个人资料页生成。所有查询只读取当前 QQ 绑定的账号。"
+  }
+}
+
