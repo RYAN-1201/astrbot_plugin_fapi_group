@@ -128,11 +128,25 @@ class MySQLStorage:
             self.last_error = str(exc)
             raise DatabaseError(f"MySQL 查询失败：{exc}") from exc
 
+    async def _fetchall(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        self.ensure_ready()
+        assert self.pool is not None
+        try:
+            async with self.pool.acquire() as connection:
+                async with connection.cursor(aiomysql.DictCursor) as cursor:
+                    await cursor.execute(sql, args)
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise DatabaseError(f"MySQL 查询失败：{exc}") from exc
+
     async def _create_tables(self) -> None:
         users = self.table("users")
         preferences = self.table("preferences")
         actions = self.table("pending_actions")
         logs = self.table("action_logs")
+        push_targets = self.table("group_push_targets")
         statements = [
             f"""
             CREATE TABLE IF NOT EXISTS {users} (
@@ -187,6 +201,18 @@ class MySQLStorage:
                 KEY idx_openid_created_at (openid, created_at),
                 KEY idx_action_created_at (action, created_at),
                 KEY idx_created_at (created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {push_targets} (
+                group_id VARCHAR(191) NOT NULL,
+                unified_msg_origin VARCHAR(1024) NOT NULL,
+                last_announcement_key VARCHAR(255) NULL,
+                last_seen_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (group_id),
+                KEY idx_last_seen_at (last_seen_at)
             ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
             """,
         ]
@@ -358,5 +384,42 @@ class MySQLStorage:
             VALUES (%s, %s, %s, %s, %s)
             """,
             (openid, group_id, action[:64], 1 if success else 0, reason[:128] or None),
+        )
+
+    async def remember_group(self, group_id: str, unified_msg_origin: str) -> None:
+        group_id = str(group_id or "").strip()
+        unified_msg_origin = str(unified_msg_origin or "").strip()
+        if not group_id or not unified_msg_origin:
+            return
+        await self._execute(
+            f"""
+            INSERT INTO {self.table('group_push_targets')}
+                (group_id, unified_msg_origin, last_seen_at)
+            VALUES (%s, %s, UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE
+                unified_msg_origin = VALUES(unified_msg_origin),
+                last_seen_at = UTC_TIMESTAMP(6)
+            """,
+            (group_id[:191], unified_msg_origin[:1024]),
+        )
+
+    async def list_push_targets(self) -> list[dict[str, Any]]:
+        return await self._fetchall(
+            f"""
+            SELECT group_id, unified_msg_origin, last_announcement_key
+            FROM {self.table('group_push_targets')}
+            WHERE unified_msg_origin <> ''
+            ORDER BY created_at ASC
+            """
+        )
+
+    async def set_announcement_cursor(self, group_id: str, announcement_key: str) -> None:
+        await self._execute(
+            f"""
+            UPDATE {self.table('group_push_targets')}
+            SET last_announcement_key = %s
+            WHERE group_id = %s
+            """,
+            (str(announcement_key or "")[:255] or None, str(group_id or "")[:191]),
         )
 

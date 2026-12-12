@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 import astrbot.api.message_components as Comp
 
@@ -21,6 +22,7 @@ from .renderers import (
     render_service_status,
     render_subscriptions,
     render_usage,
+    select_new_announcements,
     user_label,
 )
 
@@ -40,7 +42,19 @@ class FApiGroupPlugin(Star):
         self.confirm_seconds = int(config.get("unbind_confirm_seconds", 60))
         self.button_cooldown_seconds = max(float(config.get("button_cooldown_seconds", 2.0)), 0.0)
         self.help_text = str(config.get("help_text", "")).strip()
+        self.enable_availability_auto_push = bool(config.get("enable_availability_auto_push", True))
+        self.availability_push_interval_seconds = max(
+            5,
+            min(int(config.get("availability_push_interval_minutes", 60)), 1440),
+        ) * 60
+        self.enable_announcement_auto_push = bool(config.get("enable_announcement_auto_push", True))
+        self.announcement_check_interval_seconds = max(
+            1,
+            min(int(config.get("announcement_check_interval_minutes", 5)), 1440),
+        ) * 60
         self._button_clicks: dict[tuple[str, str, str], float] = {}
+        self._group_touch_at: dict[str, float] = {}
+        self._auto_push_tasks: list[asyncio.Task[Any]] = []
         self.client = FApiClient(
             base_url=str(config.get("api_base_url", "https://www.f-api.site")),
             qq_bot_token=str(config.get("qq_bot_token", "")),
@@ -58,8 +72,115 @@ class FApiGroupPlugin(Star):
                 self.storage.port,
                 self.storage.database,
             )
+            self._start_auto_push_tasks()
         except DatabaseError as exc:
             logger.error("F-API 群用户助手 MySQL 初始化失败: %s", exc)
+
+    def _start_auto_push_tasks(self) -> None:
+        if self._auto_push_tasks:
+            return
+        if self.enable_availability_auto_push:
+            self._auto_push_tasks.append(asyncio.create_task(self._availability_push_loop()))
+            logger.info(
+                "分组可用性自动推送已启用，周期 %s 分钟",
+                self.availability_push_interval_seconds // 60,
+            )
+        if self.enable_announcement_auto_push:
+            if self.client.has_admin_api:
+                self._auto_push_tasks.append(asyncio.create_task(self._announcement_push_loop()))
+                logger.info(
+                    "新公告自动推送已启用，检查周期 %s 分钟",
+                    self.announcement_check_interval_seconds // 60,
+                )
+            else:
+                logger.warning("新公告自动推送未启动：管理员 API Key 未配置")
+
+    async def _remember_group(self, event: AstrMessageEvent) -> None:
+        group_id = self._group_id(event)
+        origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if not group_id or not origin:
+            return
+        cache_key = f"{group_id}|{origin}"
+        now = time.monotonic()
+        if now - self._group_touch_at.get(cache_key, 0.0) < 600:
+            return
+        try:
+            await self.storage.remember_group(group_id, origin)
+            self._group_touch_at[cache_key] = now
+        except DatabaseError as exc:
+            logger.warning("记录自动推送群失败: %s", exc)
+
+    async def _send_group_push(self, unified_msg_origin: str, text: str) -> None:
+        chain = MessageChain().message(text)
+        if hasattr(chain, "use_markdown_"):
+            chain.use_markdown_ = self.enable_markdown
+        await self.context.send_message(unified_msg_origin, chain)
+
+    async def _push_availability_once(self) -> None:
+        targets = await self.storage.list_push_targets()
+        if not targets:
+            return
+        text = render_service_status(await self.client.get_service_status())
+        sent = 0
+        for target in targets:
+            origin = str(target.get("unified_msg_origin") or "")
+            if not origin:
+                continue
+            try:
+                await self._send_group_push(origin, text)
+                sent += 1
+            except Exception as exc:
+                logger.warning("分组可用性自动推送失败 group=%s: %s", target.get("group_id"), exc)
+        logger.info("分组可用性自动推送完成: %s/%s 个群", sent, len(targets))
+
+    async def _push_announcements_once(self) -> None:
+        targets = await self.storage.list_push_targets()
+        if not targets:
+            return
+        data = await self.client.get_announcements()
+        sent = 0
+        for target in targets:
+            group_id = str(target.get("group_id") or "")
+            origin = str(target.get("unified_msg_origin") or "")
+            cursor = str(target.get("last_announcement_key") or "")
+            new_items, latest_key = select_new_announcements(data, cursor)
+            if not latest_key or latest_key == cursor:
+                continue
+            if not new_items:
+                await self.storage.set_announcement_cursor(group_id, latest_key)
+                continue
+            try:
+                text = render_announcements(new_items)
+                await self._send_group_push(origin, text)
+                await self.storage.set_announcement_cursor(group_id, latest_key)
+                sent += 1
+            except Exception as exc:
+                logger.warning("新公告自动推送失败 group=%s: %s", group_id, exc)
+        if sent:
+            logger.info("新公告自动推送完成: %s 个群", sent)
+
+    async def _availability_push_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.availability_push_interval_seconds)
+                try:
+                    await self._push_availability_once()
+                except (FApiError, DatabaseError) as exc:
+                    logger.warning("分组可用性定时任务执行失败: %s", exc)
+        except asyncio.CancelledError:
+            raise
+
+    async def _announcement_push_loop(self) -> None:
+        try:
+            await asyncio.sleep(min(10, self.announcement_check_interval_seconds))
+            while True:
+                try:
+                    await self._push_announcements_once()
+                except (FApiError, DatabaseError) as exc:
+                    logger.warning("公告定时任务执行失败: %s", exc)
+                await asyncio.sleep(self.announcement_check_interval_seconds)
+        except asyncio.CancelledError:
+            raise
 
     def _sender_id(self, event: AstrMessageEvent) -> str:
         return str(event.get_sender_id())
@@ -195,6 +316,11 @@ class FApiGroupPlugin(Star):
         if error.status >= 500 or error.reason in {"TIMEOUT", "NETWORK_ERROR"}:
             return "账号服务暂时繁忙，请稍后重试。"
         return md_escape(error.message)
+
+    @filter.event_message_type(GROUP_MESSAGE)
+    async def remember_group_for_auto_push(self, event: AstrMessageEvent):
+        """记录群会话地址，供定时主动推送使用。"""
+        await self._remember_group(event)
 
     async def _bound_user(self, event: AstrMessageEvent) -> dict[str, Any]:
         self.storage.ensure_ready()
@@ -691,6 +817,11 @@ class FApiGroupPlugin(Star):
         yield await self._cancel_unbind_result(event)
 
     async def terminate(self):
+        for task in self._auto_push_tasks:
+            task.cancel()
+        if self._auto_push_tasks:
+            await asyncio.gather(*self._auto_push_tasks, return_exceptions=True)
+        self._auto_push_tasks.clear()
         await self.client.close()
         await self.storage.close()
         logger.info("F-API 群用户助手已停止")

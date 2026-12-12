@@ -39,7 +39,7 @@
     "description": "MySQL 表前缀",
     "type": "string",
     "default": "astrbot_fapi",
-    "hint": "插件会自动创建 users、preferences、pending_actions、action_logs 四张表"
+    "hint": "插件会自动创建 users、preferences、pending_actions、action_logs、group_push_targets 五张表"
   },
   "mysql_charset": {
     "description": "MySQL 字符集",
@@ -107,6 +107,30 @@
     "description": "同一用户同一按钮防连点时间（秒）",
     "type": "float",
     "default": 2.0
+  },
+  "enable_availability_auto_push": {
+    "description": "定时推送分组可用性",
+    "type": "bool",
+    "default": true,
+    "hint": "向插件记录到的群定时推送模型广场分组探测结果"
+  },
+  "availability_push_interval_minutes": {
+    "description": "分组可用性推送周期（分钟）",
+    "type": "int",
+    "default": 60,
+    "hint": "最小 5 分钟，修改后重载插件生效"
+  },
+  "enable_announcement_auto_push": {
+    "description": "自动推送新公告",
+    "type": "bool",
+    "default": true,
+    "hint": "只推送检查到的新增公告，旧公告不会重复推送"
+  },
+  "announcement_check_interval_minutes": {
+    "description": "新公告检查周期（分钟）",
+    "type": "int",
+    "default": 5,
+    "hint": "最小 1 分钟，修改后重载插件生效"
   },
   "low_balance_threshold": {
     "description": "低余额提示阈值（美元）",

@@ -6,10 +6,12 @@ from renderers import (
     mask_name,
     render_account,
     render_balance,
+    render_announcements,
     render_group_rates,
     render_service_status,
     render_subscriptions,
     render_usage,
+    select_new_announcements,
 )
 
 
@@ -120,6 +122,27 @@ class RendererTests(unittest.TestCase):
         self.assertIn("0.05x", text)
         self.assertIn("0.08x", text)
         self.assertIn("个性", text)
+
+    def test_new_announcement_selection(self):
+        data = {
+            "items": [
+                {"id": 3, "title": "公告三", "created_at": "2026-12-12"},
+                {"id": 2, "title": "公告二", "created_at": "2026-12-11"},
+                {"id": 1, "title": "公告一", "created_at": "2026-12-10"},
+            ]
+        }
+        first_run, cursor = select_new_announcements(data, "")
+        self.assertEqual(first_run, [])
+        self.assertEqual(cursor, "id:3")
+
+        new_items, cursor = select_new_announcements(data, "id:1")
+        self.assertEqual([item["id"] for item in new_items], [3, 2])
+        self.assertEqual(cursor, "id:3")
+        self.assertIn("公告三", render_announcements(new_items))
+
+        unchanged, cursor = select_new_announcements(data, "id:3")
+        self.assertEqual(unchanged, [])
+        self.assertEqual(cursor, "id:3")
 
     def test_group_availability(self):
         text = render_service_status(

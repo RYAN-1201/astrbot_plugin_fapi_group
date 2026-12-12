@@ -9,6 +9,8 @@
 - 当前绑定用户的月度用量查询
 - 当前绑定用户的订阅查询
 - 当前用户分组倍率、平台公告和模型广场逐分组探测可用率
+- 分组可用性定时推送，默认每 60 分钟一次
+- 新公告自动检查，只有出现新公告时才推送，默认每 5 分钟检查一次
 - QQ Markdown 菜单和交互按钮
 - 群菜单按钮可由群内成员共享点击，查询结果按实际点击者返回
 - 远程 MySQL 连接池和自动建表
@@ -53,6 +55,7 @@ astrbot_fapi_users
 astrbot_fapi_preferences
 astrbot_fapi_pending_actions
 astrbot_fapi_action_logs
+astrbot_fapi_group_push_targets
 ```
 
 也可以提前执行 `schema.sql`。修改 `mysql_table_prefix` 时，插件会使用新的表名前缀自动建表。
@@ -82,7 +85,13 @@ mysql_password = [数据库密码]
 mysql_database = astrbot
 mysql_table_prefix = astrbot_fapi
 mysql_ssl = true
+enable_availability_auto_push = true
+availability_push_interval_minutes = 60
+enable_announcement_auto_push = true
+announcement_check_interval_minutes = 5
 ```
+
+自动推送目标群会在机器人收到群消息或按钮事件时登记。公告任务首次运行只保存当前最新公告作为基线；之后检测到更新才向群内发送，插件重载后仍通过 MySQL 游标防止重复推送。
 
 ## 群指令
 
@@ -137,6 +146,7 @@ GET /api/v1/marketplace/models?include_capacity=false
 - `preferences`：按 `openid + group_id` 保存余额显示模式和低余额阈值。
 - `pending_actions`：保存解绑确认会话，AstrBot 重载后仍然有效，过期自动清理。
 - `action_logs`：保存用户查询动作、成功状态和错误原因，默认保留 30 天。
+- `group_push_targets`：保存群会话地址和每个群最后一次公告游标，用于定时主动推送和公告去重。
 
 F-API 仍然是绑定关系、余额、用量和订阅的主数据源。MySQL 镜像不会覆盖 F-API 数据。
 

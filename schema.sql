@@ -52,3 +52,14 @@ CREATE TABLE IF NOT EXISTS `astrbot_fapi_action_logs` (
     KEY `idx_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS `astrbot_fapi_group_push_targets` (
+    `group_id` VARCHAR(191) NOT NULL,
+    `unified_msg_origin` VARCHAR(1024) NOT NULL,
+    `last_announcement_key` VARCHAR(255) NULL,
+    `last_seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (`group_id`),
+    KEY `idx_last_seen_at` (`last_seen_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+

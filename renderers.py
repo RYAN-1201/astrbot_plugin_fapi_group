@@ -291,6 +291,35 @@ def render_announcements(data: Any) -> str:
     return "\n".join(lines).rstrip()
 
 
+def announcement_key(item: dict[str, Any]) -> str:
+    for key in ("id", "announcement_id", "uuid", "slug"):
+        value = item.get(key)
+        if value is not None and str(value).strip():
+            return f"{key}:{str(value).strip()}"[:255]
+    title = clean_inline(first(item, "title", "name", default=""))
+    created = clean_inline(first(item, "published_at", "created_at", "updated_at", default=""))
+    return f"fallback:{created}|{title}"[:255]
+
+
+def select_new_announcements(data: Any, cursor: str) -> tuple[list[dict[str, Any]], str]:
+    items = list_items(data)
+    if not items:
+        return [], str(cursor or "")
+    latest_key = announcement_key(items[0])
+    normalized_cursor = str(cursor or "").strip()
+    if not normalized_cursor or normalized_cursor == latest_key:
+        return [], latest_key
+
+    new_items: list[dict[str, Any]] = []
+    for item in items:
+        if announcement_key(item) == normalized_cursor:
+            return new_items, latest_key
+        new_items.append(item)
+
+    # 游标已经不在当前接口页时，只推送最新一条，避免补发多条旧公告。
+    return new_items[:1], latest_key
+
+
 def render_group_rates(sender_name: str, data: Any) -> str:
     items = list_items(data)
     lines = ["# 💵 我的分组倍率", "", user_label(sender_name), ""]
