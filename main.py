@@ -68,6 +68,22 @@ def _resolve_reward_timezone(value: str):
         raise ValueError("时区名称无效") from exc
 
 
+def _parse_speech_rewards(value: Any) -> list[float]:
+    if isinstance(value, (list, tuple)):
+        parts = value
+    else:
+        parts = re.split(r"[,，\s]+", str(value or ""))
+    rewards = []
+    for part in parts:
+        if part in (None, ""):
+            continue
+        amount = round(float(part), 8)
+        if amount < 0 or amount > 1000000:
+            raise ValueError("发言榜余额奖励范围无效")
+        rewards.append(amount)
+    return rewards[:100]
+
+
 class FApiGroupPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -115,6 +131,22 @@ class FApiGroupPlugin(Star):
         except ValueError:
             self.reward_timezone_name = "Asia/Shanghai"
             self.reward_timezone = _resolve_reward_timezone(self.reward_timezone_name)
+        self.enable_speech_ranking = bool(config.get("enable_speech_ranking", True))
+        speech_time = str(config.get("speech_ranking_time", "23:00") or "23:00").strip()
+        match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", speech_time)
+        if not match:
+            speech_time, match = "23:00", re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", "23:00")
+        assert match is not None
+        self.speech_ranking_time = speech_time
+        self.speech_ranking_hour = int(match.group(1))
+        self.speech_ranking_minute = int(match.group(2))
+        self.speech_ranking_limit = max(1, min(int(config.get("speech_ranking_limit", 10)), 100))
+        try:
+            self.speech_balance_rewards = _parse_speech_rewards(
+                config.get("speech_balance_rewards", "1,0.5,0.2")
+            )
+        except (TypeError, ValueError):
+            self.speech_balance_rewards = [1.0, 0.5, 0.2]
         self._button_clicks: dict[tuple[str, str, str], float] = {}
         self._spam_events: dict[tuple[str, str], deque[float]] = {}
         self._spam_blocked_until: dict[tuple[str, str], float] = {}
@@ -122,6 +154,7 @@ class FApiGroupPlugin(Star):
         self._group_touch_at: dict[str, float] = {}
         self._auto_push_tasks: list[asyncio.Task[Any]] = []
         self._announcement_lock = asyncio.Lock()
+        self._speech_ranking_lock = asyncio.Lock()
         self.client = FApiClient(
             base_url=str(config.get("api_base_url", "https://www.f-api.site")),
             qq_bot_token=str(config.get("qq_bot_token", "")),
@@ -163,6 +196,9 @@ class FApiGroupPlugin(Star):
                 )
             else:
                 logger.warning("新公告自动推送未启动：管理员 API Key 未配置")
+        if self.enable_speech_ranking:
+            self._auto_push_tasks.append(asyncio.create_task(self._speech_ranking_loop()))
+            logger.info("每日发言排行榜已启用，发布时间 %s", self.speech_ranking_time)
 
     async def _stop_auto_push_tasks(self) -> None:
         for task in self._auto_push_tasks:
@@ -418,11 +454,170 @@ class FApiGroupPlugin(Star):
         except asyncio.CancelledError:
             raise
 
+    def _speech_ranking_due(self, now: datetime) -> bool:
+        return (now.hour, now.minute) >= (self.speech_ranking_hour, self.speech_ranking_minute)
+
+    async def _speech_ranking_loop(self) -> None:
+        try:
+            while True:
+                now = datetime.now(self.reward_timezone)
+                if self._speech_ranking_due(now):
+                    try:
+                        await self._publish_speech_rankings(now)
+                    except (FApiError, DatabaseError) as exc:
+                        logger.warning("每日发言排行榜执行失败: %s", exc)
+                await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+
+    async def _publish_speech_rankings(self, now: datetime | None = None) -> dict[str, int]:
+        async with self._speech_ranking_lock:
+            now = now or datetime.now(self.reward_timezone)
+            rank_date = now.date().isoformat()
+            cutoff = now.astimezone(timezone.utc).replace(tzinfo=None)
+            targets = await self.storage.list_push_targets()
+            sent = failed = skipped = 0
+            for target in targets:
+                group_id = str(target.get("group_id") or "")
+                origin = str(target.get("unified_msg_origin") or "")
+                if not group_id or not origin:
+                    continue
+                run = await self.storage.create_speech_ranking_run(rank_date, group_id, cutoff)
+                if run.get("published_at"):
+                    skipped += 1
+                    continue
+                try:
+                    live_ranking = await self.storage.get_speech_ranking(
+                        rank_date, group_id, self.speech_ranking_limit
+                    )
+                    ranking = []
+                    reward_results: dict[int, str] = {}
+                    for rank_no, item in enumerate(live_ranking, 1):
+                        configured_amount = (
+                            self.speech_balance_rewards[rank_no - 1]
+                            if rank_no <= len(self.speech_balance_rewards)
+                            else 0.0
+                        )
+                        record = await self.storage.create_speech_reward(
+                            rank_date, group_id, rank_no,
+                            str(item.get("openid") or ""),
+                            str(item.get("display_name") or item.get("openid") or "用户"),
+                            int(item.get("message_count") or 0), configured_amount,
+                        )
+                        # The unique row freezes the first ranking snapshot. If a
+                        # delivery retry happens later, new messages cannot move
+                        # the reward to a different member or change its amount.
+                        item = record
+                        ranking.append(item)
+                        amount = float(record.get("balance_amount") or 0)
+                        if amount <= 0:
+                            continue
+                        status = str(record.get("status") or "pending")
+                        if status == "delivered":
+                            reward_results[rank_no] = f"+${amount:g}"
+                            continue
+                        try:
+                            reward_openid = str(record.get("openid") or "")
+                            user = await self.client.get_bound_user(reward_openid)
+                            user_id = int(user.get("user_id") or 0)
+                            if user_id <= 0 or str(user.get("qq", reward_openid)) != reward_openid:
+                                raise FApiError("网站绑定信息异常", "INVALID_BINDING")
+                            await self.client.add_speech_reward_balance(
+                                user_id,
+                                amount,
+                                reward_record_id=int(record.get("id") or 0),
+                                notes=f"{rank_date} 群 {group_id} 发言榜第 {rank_no} 名奖励",
+                            )
+                            await self.storage.mark_speech_reward(
+                                int(record["id"]), "delivered", fapi_user_id=user_id
+                            )
+                            reward_results[rank_no] = f"+${amount:g}"
+                        except FApiError as exc:
+                            if exc.reason == "QQ_NOT_BOUND":
+                                await self.storage.mark_speech_reward(
+                                    int(record["id"]), "unbound", error=exc.message
+                                )
+                                reward_results[rank_no] = "未绑定，奖励未发放"
+                            else:
+                                await self.storage.mark_speech_reward(
+                                    int(record["id"]), "failed", error=exc.message
+                                )
+                                raise
+                    lines = [f"# 🏆 {rank_date} 发言排行榜", "", f"> 统计截止：{now.strftime('%H:%M')}", ""]
+                    if ranking:
+                        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+                        for rank_no, item in enumerate(ranking, 1):
+                            name = md_escape(item.get("display_name") or item.get("openid") or "用户")
+                            suffix = reward_results.get(rank_no, "")
+                            reward_text = f" · {suffix}" if suffix else ""
+                            lines.append(
+                                f"{medals.get(rank_no, f'{rank_no}.')} **{name}** — "
+                                f"{int(item.get('message_count') or 0)} 条{reward_text}"
+                            )
+                    else:
+                        lines.append("今天暂时没有发言记录。")
+                    await self._send_group_push(origin, "\n".join(lines))
+                    await self.storage.mark_speech_ranking_run(
+                        rank_date, group_id, published=True
+                    )
+                    sent += 1
+                except Exception as exc:
+                    failed += 1
+                    await self.storage.mark_speech_ranking_run(
+                        rank_date, group_id, published=False, error=str(exc)
+                    )
+                    logger.warning("发言排行榜发布失败 group=%s: %s", group_id, exc)
+            return {"sent": sent, "failed": failed, "skipped": skipped, "total": len(targets)}
+
     def _sender_id(self, event: AstrMessageEvent) -> str:
         return str(event.get_sender_id())
 
     def _sender_name(self, event: AstrMessageEvent) -> str:
-        return str(event.get_sender_name() or "用户")
+        generic_names = {"", "用户", "user", "unknown", "none", "null"}
+
+        def usable(value: Any) -> str:
+            text = str(value or "").strip()
+            return "" if text.lower() in generic_names else text
+
+        # Different AstrBot adapters expose the sender name in different places.
+        # QQ official-bot events in particular may make get_sender_name() return
+        # the generic word "用户", while retaining a nickname/card in the raw
+        # sender payload.
+        name_getter = getattr(event, "get_sender_name", None)
+        name = usable(name_getter() if callable(name_getter) else "")
+        if name:
+            return name
+
+        message_obj = getattr(event, "message_obj", None)
+        sender = getattr(message_obj, "sender", None)
+        raw_message = getattr(message_obj, "raw_message", None)
+        candidates = []
+        for source in (sender, raw_message):
+            if isinstance(source, dict):
+                candidates.extend(
+                    source.get(key)
+                    for key in ("card", "nickname", "nick", "display_name", "name")
+                )
+                nested_sender = source.get("sender")
+                if isinstance(nested_sender, dict):
+                    candidates.extend(
+                        nested_sender.get(key)
+                        for key in ("card", "nickname", "nick", "display_name", "name")
+                    )
+            elif source is not None:
+                candidates.extend(
+                    getattr(source, key, None)
+                    for key in ("card", "nickname", "nick", "display_name", "name")
+                )
+        for candidate in candidates:
+            name = usable(candidate)
+            if name:
+                return name
+
+        # QQ official bots do not always receive a nickname. Showing the sender
+        # identifier is still more useful than the fixed label "用户".
+        sender_id = usable(self._sender_id(event))
+        return sender_id or "用户"
 
     def _group_id(self, event: AstrMessageEvent) -> str:
         getter = getattr(event, "get_group_id", None)
@@ -637,8 +832,19 @@ class FApiGroupPlugin(Star):
 
     @filter.event_message_type(GROUP_MESSAGE)
     async def remember_group_for_auto_push(self, event: AstrMessageEvent):
-        """记录群会话地址，供定时主动推送使用。"""
+        """记录群会话地址并累计当日发言次数。"""
         await self._remember_group(event)
+        if not self.enable_speech_ranking:
+            return
+        try:
+            await self.storage.record_group_message(
+                datetime.now(self.reward_timezone).date().isoformat(),
+                self._group_id(event),
+                self._sender_id(event),
+                self._sender_name(event),
+            )
+        except DatabaseError as exc:
+            logger.warning("记录群发言次数失败: %s", exc)
 
     async def _bound_user(self, event: AstrMessageEvent) -> dict[str, Any]:
         self.storage.ensure_ready()

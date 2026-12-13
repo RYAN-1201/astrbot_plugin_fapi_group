@@ -71,6 +71,67 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
         p.client.get_bound_user.return_value = {"user_id": 7, "qq": "qq"}
 
+    async def test_sender_name_uses_raw_nickname_before_id(self):
+        event = SimpleNamespace(
+            get_sender_name=lambda: "用户",
+            get_sender_id=lambda: "openid-123",
+            message_obj=SimpleNamespace(
+                sender=None,
+                raw_message={"sender": {"card": "群名片", "nickname": "QQ昵称"}},
+            ),
+        )
+        self.assertEqual(self.p._sender_name(event), "群名片")
+
+    async def test_sender_name_falls_back_to_sender_id(self):
+        event = SimpleNamespace(
+            get_sender_name=lambda: "用户",
+            get_sender_id=lambda: "openid-123",
+            message_obj=SimpleNamespace(sender=None, raw_message={}),
+        )
+        self.assertEqual(self.p._sender_name(event), "openid-123")
+
+    async def test_speech_ranking_delivers_and_publishes_once(self):
+        p = self.p
+        p._speech_ranking_lock = asyncio.Lock()
+        p.reward_timezone = timezone.utc
+        p.speech_ranking_limit = 10
+        p.speech_balance_rewards = [1.0, 0.5]
+        p.storage.list_push_targets.return_value = [
+            {"group_id": "g", "unified_msg_origin": "qq:g"}
+        ]
+        p.storage.create_speech_ranking_run.side_effect = [
+            {"published_at": None}, {"published_at": "2026-12-13 23:00:01"}
+        ]
+        p.storage.get_speech_ranking.return_value = [
+            {"openid": "qq", "display_name": "张三", "message_count": 25}
+        ]
+        p.storage.create_speech_reward.return_value = {
+            "id": 9, "status": "pending", "openid": "qq",
+            "display_name": "张三", "message_count": 25, "balance_amount": 1.0,
+        }
+        p.client.get_bound_user.return_value = {"user_id": 7, "qq": "qq"}
+        p._send_group_push = AsyncMock()
+
+        now = datetime(2026, 12, 13, 23, 0, tzinfo=timezone.utc)
+        first = await p._publish_speech_rankings(now)
+        second = await p._publish_speech_rankings(now)
+
+        self.assertEqual(first["sent"], 1)
+        self.assertEqual(second["skipped"], 1)
+        p.client.add_speech_reward_balance.assert_awaited_once_with(
+            7,
+            1.0,
+            reward_record_id=9,
+            notes="2026-12-13 群 g 发言榜第 1 名奖励",
+        )
+        sent_text = p._send_group_push.await_args.args[1]
+        self.assertIn("张三", sent_text)
+        self.assertIn("25 条", sent_text)
+        self.assertIn("+$1", sent_text)
+        p.storage.mark_speech_ranking_run.assert_awaited_once_with(
+            "2026-12-13", "g", published=True
+        )
+
     async def test_visible_only_and_manual_latest(self):
         date = "2026-12-13T08:00:00+08:00"
         rows = [notice(1), notice(2, starts_at=date), notice(3, ends_at=date),
@@ -80,6 +141,19 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         items = mod.public_announcements(rows, datetime(2026, 12, 13, tzinfo=timezone.utc))
         self.assertEqual([a["id"] for a in items], [2, 1])
         self.assertNotIn("消息1", mod.render_announcements(items))
+
+    async def test_latest_full_text_query_and_push_once(self):
+        p = self.p
+        self.group["last_announcement_key"] = "id:39"
+        body = "开头。\n\n" + "正文。" * 130 + "\n\n最后一段。"
+        p.client.get_active_announcements.return_value = [notice(39), notice(40, content=body)]
+        manual = await p._announcements_result(self.event)
+        await p._push_announcements_once()
+        await p._push_announcements_once()
+        p._send_group_push.assert_awaited_once()
+        for text in (manual, p._send_group_push.await_args.args[1]):
+            self.assertEqual(text.count(body), 1)
+            self.assertNotIn("消息39", text)
 
     async def test_first_empty_then_scheduled_and_concurrent(self):
         p = self.p

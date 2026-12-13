@@ -260,16 +260,15 @@ def render_subscriptions(sender_name: str, data: Any) -> str:
     return "\n".join(lines).rstrip()
 
 
-def _markdown_excerpt(value: Any, limit: int = 100) -> str:
-    text = str(value or "").replace("\r", " ").replace("\n", " ")
-    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"(^|\s)#{1,6}\s*", r"\1", text)
-    text = re.sub(r"[*_`~>|]+", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > limit:
-        text = text[:limit].rstrip() + "…"
-    return text
+def announcement_body(item: dict[str, Any]) -> str:
+    """Keep the full text and paragraph breaks, preferring either body over a summary."""
+    text = next((str(item[k]).strip() for k in ("content", "body", "summary")
+                 if item.get(k) and str(item[k]).strip()), "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"(\*\*|~~|`)([^\n]+?)\1", r"\2", text)
+    return re.sub(r"!?\[([^\]\n]*)\]\(([^)\n]+)\)", r"\1（\2）", text)
 
 
 def public_announcements(data: Any, now: datetime | None = None) -> list[dict[str, Any]]:
@@ -300,14 +299,14 @@ def render_announcements(data: Any, *, push: bool = False) -> str:
         return "\n".join(lines)
     for index, item in enumerate(items if push else items[:1], 1):
         title = first(item, "title", "name", default=f"公告 {index}")
-        content = _markdown_excerpt(first(item, "content", "summary", "body", default=""))
+        content = announcement_body(item)
         created = first(item, "published_at", "starts_at", "created_at", "updated_at", default="")
         prefix = f"{index}. " if push and len(items) > 1 else ""
-        lines.append(f"## {prefix}{md_escape(clean_inline(title)[:100])}")
+        lines.append(f"## {prefix}{md_escape(clean_inline(title))}")
         if created:
             lines.append(f"时间：{md_escape(_format_time(created))}")
         if content:
-            lines.append(md_escape(content))
+            lines.extend(["", md_escape(content)])
         lines.append("")
     return "\n".join(lines).rstrip()
 

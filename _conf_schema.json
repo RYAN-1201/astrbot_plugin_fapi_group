@@ -175,6 +175,30 @@
     "type": "string",
     "default": "Asia/Shanghai"
   },
+  "enable_speech_ranking": {
+    "description": "启用每日群发言排行榜",
+    "type": "bool",
+    "default": true,
+    "hint": "统计每个群当天 00:00 到发布时间的发言次数，并自动发放网站余额奖励"
+  },
+  "speech_ranking_time": {
+    "description": "每日发言榜发布时间",
+    "type": "string",
+    "default": "23:00",
+    "hint": "使用 HH:MM 24 小时格式，时区跟随 reward_timezone"
+  },
+  "speech_ranking_limit": {
+    "description": "发言榜展示人数",
+    "type": "int",
+    "default": 10,
+    "hint": "范围 1 到 100"
+  },
+  "speech_balance_rewards": {
+    "description": "发言榜各名次余额奖励",
+    "type": "string",
+    "default": "1,0.5,0.2",
+    "hint": "按名次用逗号分隔，默认第一名 1 美元、第二名 0.5 美元、第三名 0.2 美元；填 0 表示该名次不发奖励"
+  },
   "enable_availability_auto_push": {
     "description": "定时推送分组可用性",
     "type": "bool",

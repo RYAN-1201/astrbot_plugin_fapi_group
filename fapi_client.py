@@ -206,6 +206,36 @@ class FApiClient:
             raise FApiError("余额接口未返回匹配的用户及余额，请核对网站流水", "INVALID_DELIVERY")
         return data
 
+    async def add_speech_reward_balance(
+        self,
+        user_id: int,
+        amount: float,
+        *,
+        reward_record_id: int,
+        notes: str,
+    ) -> dict[str, Any]:
+        if user_id <= 0 or reward_record_id <= 0 or not math.isfinite(amount) or amount <= 0:
+            raise FApiError("余额发放参数错误", "INVALID_PRIZE")
+        data = await self._request(
+            "POST",
+            f"/users/{int(user_id)}/balance",
+            admin=True,
+            json={
+                "balance": float(amount),
+                "operation": "add",
+                "notes": str(notes or "")[:500],
+            },
+            idempotency_key=f"astrbot-fapi-speech-{int(reward_record_id)}",
+        )
+        if (
+            not isinstance(data, dict)
+            or type(data.get("id")) is not int or data["id"] != user_id
+            or type(data.get("balance")) not in (int, float)
+            or not math.isfinite(data["balance"])
+        ):
+            raise FApiError("余额接口未返回匹配的用户及余额，请核对网站流水", "INVALID_DELIVERY")
+        return data
+
     async def get_announcements(self) -> Any:
         return await self._request(
             "GET",

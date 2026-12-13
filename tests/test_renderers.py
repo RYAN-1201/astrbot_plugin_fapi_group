@@ -127,6 +127,22 @@ class RendererTests(unittest.TestCase):
         self.assertIn("0.08x", text)
         self.assertIn("个性", text)
 
+    def test_full_announcement_keeps_title_paragraphs_and_last_line(self):
+        title = "标题" * 60 + "末尾"
+        paragraph = "完整内容。" * 100
+        item = {"title": title, "content": f"**第一段**\r\n\r\n{paragraph}<br/>最后一句。"}
+        for push in (False, True):
+            text = render_announcements([item], push=push)
+            self.assertIn(title, text)
+            self.assertTrue(text.endswith(f"第一段\n\n{paragraph}\n最后一句。"))
+
+    def test_announcement_prefers_full_body_and_preserves_symbols(self):
+        item = {"content": "  ", "body": "### 通知\nmodel_v2 > 1，见[详情](https://example.org)", "summary": "摘要"}
+        text = render_announcements([item])
+        self.assertIn("通知\nmodel\\_v2 \\> 1，见详情（https://example.org）", text)
+        self.assertNotIn("摘要", text)
+        self.assertTrue(render_announcements([{"summary": "仅有摘要"}]).endswith("仅有摘要"))
+
     def test_new_announcement_selection(self):
         data = {
             "items": [

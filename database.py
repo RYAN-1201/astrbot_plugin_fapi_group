@@ -5,6 +5,7 @@ import re
 import secrets
 import ssl
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -152,6 +153,9 @@ class MySQLStorage:
         point_transactions = self.table("point_transactions")
         lottery_prizes = self.table("lottery_prizes")
         lottery_records = self.table("lottery_records")
+        speech_counts = self.table("speech_daily_counts")
+        speech_runs = self.table("speech_ranking_runs")
+        speech_rewards = self.table("speech_ranking_rewards")
         statements = [
             f"""
             CREATE TABLE IF NOT EXISTS {users} (
@@ -299,6 +303,52 @@ class MySQLStorage:
                 KEY idx_openid_draw_date (openid, draw_date),
                 KEY idx_draw_date (draw_date),
                 KEY idx_status_created_at (status, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {speech_counts} (
+                rank_date DATE NOT NULL,
+                group_id VARCHAR(191) NOT NULL,
+                openid VARCHAR(64) NOT NULL,
+                display_name VARCHAR(255) NOT NULL,
+                message_count INT UNSIGNED NOT NULL DEFAULT 0,
+                first_message_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                last_message_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (rank_date, group_id, openid),
+                KEY idx_group_date_count (group_id, rank_date, message_count)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {speech_runs} (
+                rank_date DATE NOT NULL,
+                group_id VARCHAR(191) NOT NULL,
+                cutoff_at DATETIME(6) NOT NULL,
+                published_at DATETIME(6) NULL,
+                last_error VARCHAR(500) NULL,
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (rank_date, group_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS {speech_rewards} (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                rank_date DATE NOT NULL,
+                group_id VARCHAR(191) NOT NULL,
+                rank_no INT UNSIGNED NOT NULL,
+                openid VARCHAR(64) NOT NULL,
+                display_name VARCHAR(255) NOT NULL,
+                message_count INT UNSIGNED NOT NULL,
+                balance_amount DECIMAL(20, 8) NOT NULL DEFAULT 0,
+                fapi_user_id BIGINT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                delivery_error VARCHAR(500) NULL,
+                delivered_at DATETIME(6) NULL,
+                created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_speech_group_date_rank (rank_date, group_id, rank_no),
+                KEY idx_speech_reward_status (status, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
             """,
         ]
@@ -603,6 +653,126 @@ class MySQLStorage:
                 last_seen_at = UTC_TIMESTAMP(6)
             """,
             (group_id[:191], unified_msg_origin[:1024]),
+        )
+
+    async def record_group_message(
+        self, rank_date: str, group_id: str, openid: str, display_name: str
+    ) -> None:
+        await self._execute(
+            f"""
+            INSERT INTO {self.table('speech_daily_counts')}
+                (rank_date, group_id, openid, display_name, message_count)
+            VALUES (%s, %s, %s, %s, 1)
+            ON DUPLICATE KEY UPDATE
+                display_name = VALUES(display_name),
+                message_count = message_count + 1,
+                last_message_at = UTC_TIMESTAMP(6)
+            """,
+            (
+                str(rank_date)[:10],
+                str(group_id or "")[:191],
+                str(openid or "")[:64],
+                str(display_name or openid or "用户")[:255],
+            ),
+        )
+
+    async def get_speech_ranking(
+        self, rank_date: str, group_id: str, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 100))
+        return await self._fetchall(
+            f"""
+            SELECT openid, display_name, message_count
+            FROM {self.table('speech_daily_counts')}
+            WHERE rank_date = %s AND group_id = %s
+            ORDER BY message_count DESC, first_message_at ASC, openid ASC
+            LIMIT {limit}
+            """,
+            (str(rank_date)[:10], str(group_id or "")[:191]),
+        )
+
+    async def create_speech_ranking_run(
+        self, rank_date: str, group_id: str, cutoff_at: datetime
+    ) -> dict[str, Any]:
+        await self._execute(
+            f"""
+            INSERT IGNORE INTO {self.table('speech_ranking_runs')}
+                (rank_date, group_id, cutoff_at)
+            VALUES (%s, %s, %s)
+            """,
+            (str(rank_date)[:10], str(group_id or "")[:191], cutoff_at),
+        )
+        return await self._fetchone(
+            f"""
+            SELECT rank_date, group_id, cutoff_at, published_at, last_error
+            FROM {self.table('speech_ranking_runs')}
+            WHERE rank_date = %s AND group_id = %s
+            """,
+            (str(rank_date)[:10], str(group_id or "")[:191]),
+        ) or {}
+
+    async def create_speech_reward(
+        self,
+        rank_date: str,
+        group_id: str,
+        rank_no: int,
+        openid: str,
+        display_name: str,
+        message_count: int,
+        balance_amount: float,
+    ) -> dict[str, Any]:
+        await self._execute(
+            f"""
+            INSERT IGNORE INTO {self.table('speech_ranking_rewards')}
+                (rank_date, group_id, rank_no, openid, display_name, message_count, balance_amount)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                str(rank_date)[:10], str(group_id or "")[:191], max(1, int(rank_no)),
+                str(openid or "")[:64], str(display_name or openid or "用户")[:255],
+                max(0, int(message_count)), max(0.0, float(balance_amount)),
+            ),
+        )
+        return await self._fetchone(
+            f"""
+            SELECT id, rank_date, group_id, rank_no, openid, display_name,
+                   message_count, balance_amount, fapi_user_id, status, delivery_error
+            FROM {self.table('speech_ranking_rewards')}
+            WHERE rank_date = %s AND group_id = %s AND rank_no = %s
+            """,
+            (str(rank_date)[:10], str(group_id or "")[:191], max(1, int(rank_no))),
+        ) or {}
+
+    async def mark_speech_reward(
+        self,
+        record_id: int,
+        status: str,
+        *,
+        fapi_user_id: int = 0,
+        error: str = "",
+    ) -> None:
+        await self._execute(
+            f"""
+            UPDATE {self.table('speech_ranking_rewards')}
+            SET status = %s, fapi_user_id = NULLIF(%s, 0), delivery_error = %s,
+                delivered_at = IF(%s = 'delivered', UTC_TIMESTAMP(6), delivered_at)
+            WHERE id = %s
+            """,
+            (status[:16], max(0, int(fapi_user_id)), str(error or "")[:500] or None,
+             status[:16], int(record_id)),
+        )
+
+    async def mark_speech_ranking_run(
+        self, rank_date: str, group_id: str, *, published: bool, error: str = ""
+    ) -> None:
+        await self._execute(
+            f"""
+            UPDATE {self.table('speech_ranking_runs')}
+            SET published_at = IF(%s = 1, UTC_TIMESTAMP(6), published_at), last_error = %s
+            WHERE rank_date = %s AND group_id = %s
+            """,
+            (1 if published else 0, str(error or "")[:500] or None,
+             str(rank_date)[:10], str(group_id or "")[:191]),
         )
 
     async def list_push_targets(self, push_type: str = "") -> list[dict[str, Any]]:

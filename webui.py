@@ -11,7 +11,7 @@ from astrbot.api.web import error_response, json_response, request
 
 from .database import DatabaseError
 from .fapi_client import FApiError
-from .renderers import as_float, as_int, list_items
+from .renderers import announcement_body, as_float, as_int, list_items
 
 
 PLUGIN_NAME = "astrbot_plugin_fapi_group"
@@ -119,7 +119,7 @@ class FApiDashboardAPI:
             return json_response(
                 _jsonable(
                     {
-                        "version": "0.6.1",
+                        "version": "0.7.0",
                         "database_ready": self.plugin.storage.ready,
                         "admin_api_ready": self.plugin.client.has_admin_api,
                         "target_count": len(targets),
@@ -142,7 +142,10 @@ class FApiDashboardAPI:
         if not self.plugin.client.has_admin_api:
             return error_response("管理员 API Key 未配置", status_code=400)
         try:
-            return json_response({"items": _jsonable(list_items(await self.plugin.client.get_announcements()))})
+            items = list_items(await self.plugin.client.get_announcements())
+            return json_response({"items": _jsonable([
+                {**item, "display_content": announcement_body(item)} for item in items
+            ])})
         except FApiError as exc:
             return error_response(str(exc), status_code=exc.status or 502)
 
