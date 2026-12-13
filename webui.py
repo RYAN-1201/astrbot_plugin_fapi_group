@@ -119,7 +119,7 @@ class FApiDashboardAPI:
             return json_response(
                 _jsonable(
                     {
-                        "version": "0.6.0",
+                        "version": "0.6.1",
                         "database_ready": self.plugin.storage.ready,
                         "admin_api_ready": self.plugin.client.has_admin_api,
                         "target_count": len(targets),
@@ -294,6 +294,12 @@ class FApiDashboardAPI:
             record = await self.plugin.storage.get_lottery_record(record_id)
             if not record:
                 return error_response("抽奖记录不存在", status_code=404)
+            if "credited" in payload:
+                if type(payload["credited"]) is not bool:
+                    return error_response("核对结果无效", status_code=400)
+                if not await self.plugin.storage.reconcile_balance_delivery(record_id, payload["credited"]):
+                    return error_response("发放记录已变化，请刷新后再核对", status_code=409)
+                return json_response({"ok": True})
             if str(record.get("prize_type") or "") == "balance":
                 result = await self.plugin.deliver_balance_prize(record_id)
                 if not result.get("ok"):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import ssl
@@ -214,6 +215,7 @@ class MySQLStorage:
                 availability_enabled TINYINT(1) NOT NULL DEFAULT 1,
                 announcement_enabled TINYINT(1) NOT NULL DEFAULT 1,
                 last_announcement_key VARCHAR(255) NULL,
+                announcement_seen LONGTEXT NULL,
                 last_availability_push_at DATETIME(6) NULL,
                 last_announcement_push_at DATETIME(6) NULL,
                 last_push_error VARCHAR(500) NULL,
@@ -290,6 +292,7 @@ class MySQLStorage:
                 balance_after BIGINT NOT NULL,
                 status VARCHAR(16) NOT NULL DEFAULT 'completed',
                 delivery_error VARCHAR(500) NULL,
+                delivery_started_at DATETIME(6) NULL,
                 created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
                 delivered_at DATETIME(6) NULL,
                 PRIMARY KEY (id),
@@ -334,6 +337,7 @@ class MySQLStorage:
         columns = {
             "availability_enabled": "TINYINT(1) NOT NULL DEFAULT 1",
             "announcement_enabled": "TINYINT(1) NOT NULL DEFAULT 1",
+            "announcement_seen": "LONGTEXT NULL",
             "last_availability_push_at": "DATETIME(6) NULL",
             "last_announcement_push_at": "DATETIME(6) NULL",
             "last_push_error": "VARCHAR(500) NULL",
@@ -361,6 +365,7 @@ class MySQLStorage:
             "lottery_records": {
                 "fapi_user_id": "BIGINT NULL AFTER `prize_value`",
                 "delivery_error": "VARCHAR(500) NULL AFTER `status`",
+                "delivery_started_at": "DATETIME(6) NULL",
             },
         }
         for suffix, columns in table_columns.items():
@@ -379,6 +384,12 @@ class MySQLStorage:
                     await self._execute(
                         f"ALTER TABLE {self.table(suffix)} ADD COLUMN `{column}` {definition}"
                     )
+                    if column == "delivery_started_at":
+                        await self._execute(
+                            f"""UPDATE {self.table('lottery_records')}
+                                SET status = 'review'
+                                WHERE prize_type = 'balance' AND status IN ('pending', 'failed')"""
+                        )
         prize_value_column = await self._fetchone(
             """
             SELECT DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE
@@ -596,6 +607,7 @@ class MySQLStorage:
 
     async def list_push_targets(self, push_type: str = "") -> list[dict[str, Any]]:
         where = "WHERE unified_msg_origin <> ''"
+        extra = "announcement_seen," if push_type == "announcement" else ""
         if push_type == "availability":
             where += " AND availability_enabled = 1"
         elif push_type == "announcement":
@@ -604,7 +616,7 @@ class MySQLStorage:
             f"""
             SELECT group_id, unified_msg_origin,
                    availability_enabled, announcement_enabled,
-                   last_announcement_key,
+                   last_announcement_key, {extra}
                    last_availability_push_at, last_announcement_push_at,
                    last_push_error, last_seen_at, created_at
             FROM {self.table('group_push_targets')}
@@ -613,14 +625,14 @@ class MySQLStorage:
             """
         )
 
-    async def set_announcement_cursor(self, group_id: str, announcement_key: str) -> None:
+    async def set_announcement_cursor(self, group_id: str, announcement_key: str, seen: set[int]) -> None:
         await self._execute(
             f"""
             UPDATE {self.table('group_push_targets')}
-            SET last_announcement_key = %s
+            SET last_announcement_key = %s, announcement_seen = %s
             WHERE group_id = %s
             """,
-            (str(announcement_key or "")[:255] or None, str(group_id or "")[:191]),
+            (announcement_key, json.dumps(sorted(seen)), group_id),
         )
 
     async def set_group_push_enabled(
@@ -1130,7 +1142,8 @@ class MySQLStorage:
         draws = await self._fetchone(
             f"""
             SELECT COUNT(*) AS draws_today,
-                   COALESCE(SUM(status IN ('pending', 'failed')), 0) AS pending_items
+                   (SELECT COUNT(*) FROM {self.table('lottery_records')}
+                    WHERE status IN ('pending', 'failed', 'sending', 'review')) AS pending_items
             FROM {self.table('lottery_records')}
             WHERE draw_date = %s
             """,
@@ -1144,9 +1157,10 @@ class MySQLStorage:
             f"""
             SELECT id, openid, group_id, draw_date, prize_name, prize_type,
                    prize_value, fapi_user_id, cost_points, balance_after, status,
-                   delivery_error, created_at, delivered_at
+                   delivery_error, created_at, delivered_at,
+                   (status = 'sending' AND delivery_started_at < UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE) AS stalled
             FROM {self.table('lottery_records')}
-            ORDER BY id DESC
+            ORDER BY (status = 'completed') ASC, id DESC
             LIMIT {limit}
             """
         )
@@ -1164,25 +1178,51 @@ class MySQLStorage:
             (max(1, int(record_id)),),
         )
 
+    async def claim_balance_delivery(self, record_id: int) -> bool:
+        # A previous process may have disappeared after the remote credit. Do not
+        # reclaim ambiguous writes automatically: reconcile the ledger first.
+        affected = await self._execute(
+            f"""
+            UPDATE {self.table('lottery_records')}
+            SET status = 'sending', delivery_started_at = UTC_TIMESTAMP(6), delivery_error = NULL
+            WHERE id = %s AND prize_type = 'balance' AND status IN ('pending', 'failed')
+            """,
+            (record_id,),
+        )
+        return affected == 1
+
     async def mark_lottery_delivered(self, record_id: int) -> bool:
         affected = await self._execute(
             f"""
             UPDATE {self.table('lottery_records')}
             SET status = 'completed', delivery_error = NULL, delivered_at = UTC_TIMESTAMP(6)
-            WHERE id = %s AND status IN ('pending', 'failed')
+            WHERE id = %s AND ((prize_type = 'balance' AND status = 'sending')
+                OR (prize_type = 'item' AND status IN ('pending', 'failed')))
             """,
             (max(1, int(record_id)),),
         )
         return affected > 0
 
-    async def mark_lottery_delivery_failed(self, record_id: int, error: str) -> bool:
+    async def mark_lottery_delivery_failed(self, record_id: int, error: str, *, review: bool = False) -> bool:
         affected = await self._execute(
             f"""
             UPDATE {self.table('lottery_records')}
-            SET status = 'failed', delivery_error = %s
-            WHERE id = %s AND status IN ('pending', 'failed')
+            SET status = %s, delivery_error = %s
+            WHERE id = %s AND prize_type = 'balance' AND status = 'sending'
             """,
-            (str(error or "发放失败")[:500], max(1, int(record_id))),
+            ("review" if review else "failed", str(error or "发放失败")[:500], record_id),
         )
         return affected > 0
+
+    async def reconcile_balance_delivery(self, record_id: int, credited: bool) -> bool:
+        affected = await self._execute(
+            f"""
+            UPDATE {self.table('lottery_records')}
+            SET status = %s, delivery_error = NULL, delivered_at = IF(%s, UTC_TIMESTAMP(6), NULL)
+            WHERE id = %s AND prize_type = 'balance' AND (status = 'review'
+                OR (status = 'sending' AND delivery_started_at < UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE))
+            """,
+            ('completed' if credited else 'failed', int(credited), record_id),
+        )
+        return affected == 1
 

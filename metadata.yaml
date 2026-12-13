@@ -1,7 +1,7 @@
 name: astrbot_plugin_fapi_group
 display_name: F-API 群用户助手
 desc: 面向 QQ 群用户的 F-API 账号查询、签到积分、余额抽奖、防刷屏、公告推送与分组可用性插件。
-version: 0.6.0
+version: 0.6.1
 author: RYAN-1201
 repo: "https://github.com/RYAN-1201/astrbot_plugin_fapi_group"
 astrbot_version: ">=4.30.4"

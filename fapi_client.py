@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import math
 import time
 from typing import Any
 from urllib.parse import quote
@@ -89,7 +90,8 @@ class FApiClient:
 
         session = await self._get_session()
         url = f"{self.base_url}{prefix}{path}"
-        attempts = 3 if method.upper() == "GET" or idempotency_key else 1
+        # A timeout after a write is ambiguous; only retry reads automatically.
+        attempts = 3 if method.upper() == "GET" else 1
         retry_statuses = {429, 500, 502, 503, 504}
         for attempt in range(attempts):
             try:
@@ -99,11 +101,17 @@ class FApiClient:
                     headers=headers,
                     params=params,
                     json=json,
+                    allow_redirects=False,
                 ) as response:
                     try:
                         body = await response.json(content_type=None)
-                    except Exception:
+                    except ValueError:
                         body = {}
+                    if idempotency_key and 200 <= response.status < 300 and (
+                        not isinstance(body, dict) or type(body.get("code")) is not int
+                        or body["code"] != 0 or "data" not in body
+                    ):
+                        raise FApiError("余额接口响应异常，请核对网站流水", "INVALID_DELIVERY", response.status)
                     if 200 <= response.status < 300 and (
                         not isinstance(body, dict) or body.get("code", 0) == 0
                     ):
@@ -176,6 +184,8 @@ class FApiClient:
         lottery_record_id: int,
         notes: str,
     ) -> dict[str, Any]:
+        if user_id <= 0 or lottery_record_id <= 0 or not math.isfinite(amount) or amount <= 0:
+            raise FApiError("余额发放参数错误", "INVALID_PRIZE")
         data = await self._request(
             "POST",
             f"/users/{int(user_id)}/balance",
@@ -187,7 +197,14 @@ class FApiClient:
             },
             idempotency_key=f"astrbot-fapi-lottery-{int(lottery_record_id)}",
         )
-        return data if isinstance(data, dict) else {}
+        if (
+            not isinstance(data, dict)
+            or type(data.get("id")) is not int or data["id"] != user_id
+            or type(data.get("balance")) not in (int, float)
+            or not math.isfinite(data["balance"])
+        ):
+            raise FApiError("余额接口未返回匹配的用户及余额，请核对网站流水", "INVALID_DELIVERY")
+        return data
 
     async def get_announcements(self) -> Any:
         return await self._request(
@@ -196,6 +213,32 @@ class FApiClient:
             admin=True,
             params={"page": 1, "page_size": 5, "sort_by": "created_at", "sort_order": "desc"},
         )
+
+    async def get_active_announcements(self) -> list[dict[str, Any]]:
+        """Read a complete snapshot; never advance a group baseline on a broken page."""
+        items: dict[int, dict[str, Any]] = {}
+        page = 1
+        while True:
+            data = await self._request(
+                "GET", "/announcements", admin=True,
+                params={"page": page, "page_size": 100, "status": "active",
+                        "sort_by": "id", "sort_order": "desc"},
+            )
+            rows = data.get("items") if isinstance(data, dict) else data
+            total = data.get("total") if isinstance(data, dict) else None
+            if not isinstance(rows, list) or (total is not None and (type(total) is not int or total < 0)):
+                raise FApiError("公告列表格式异常", "INVALID_ANNOUNCEMENTS")
+            for row in rows:
+                if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+                    raise FApiError("公告 ID 格式异常", "INVALID_ANNOUNCEMENTS")
+                if row["id"] in items:
+                    raise FApiError("公告分页发生变化，请稍后重试", "ANNOUNCEMENTS_CHANGED")
+                items[row["id"]] = row
+            if (total is not None and len(items) == total) or (total is None and len(rows) < 100):
+                return list(items.values())
+            if not rows or (total is not None and len(items) > total):
+                raise FApiError("公告分页不完整", "INVALID_ANNOUNCEMENTS")
+            page += 1
 
     async def get_user_group_rates(self, user_id: int) -> list[dict[str, Any]]:
         now = time.monotonic()

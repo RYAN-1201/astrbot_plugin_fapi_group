@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from html import unescape
 import re
 from typing import Any
@@ -272,17 +272,38 @@ def _markdown_excerpt(value: Any, limit: int = 100) -> str:
     return text
 
 
-def render_announcements(data: Any) -> str:
+def public_announcements(data: Any, now: datetime | None = None) -> list[dict[str, Any]]:
+    """The admin list also contains scheduled and audience-restricted entries."""
+    now = now or datetime.now(timezone.utc)
+    visible = []
+    for item in list_items(data):
+        if item.get("status") != "active" or item.get("targeting") not in (None, {}, {"any_of": []}, {"any_of": None}):
+            continue
+        try:
+            start = item.get("starts_at")
+            end = item.get("ends_at")
+            if start is not None and now < datetime.fromisoformat(start.replace("Z", "+00:00")):
+                continue
+            if end is not None and now >= datetime.fromisoformat(end.replace("Z", "+00:00")):
+                continue
+        except (ValueError, TypeError, AttributeError):
+            continue
+        visible.append(item)
+    return sorted(visible, key=lambda item: item["id"], reverse=True)
+
+
+def render_announcements(data: Any, *, push: bool = False) -> str:
     items = list_items(data)
-    lines = ["# 📢 平台公告", ""]
+    lines = ["# 📢 平台新公告" if push else "# 📢 最新公告", ""]
     if not items:
         lines.append("当前没有新公告。")
         return "\n".join(lines)
-    for index, item in enumerate(items[:5], 1):
+    for index, item in enumerate(items if push else items[:1], 1):
         title = first(item, "title", "name", default=f"公告 {index}")
         content = _markdown_excerpt(first(item, "content", "summary", "body", default=""))
-        created = first(item, "published_at", "created_at", "updated_at", default="")
-        lines.append(f"## {index}. {md_escape(title)}")
+        created = first(item, "published_at", "starts_at", "created_at", "updated_at", default="")
+        prefix = f"{index}. " if push and len(items) > 1 else ""
+        lines.append(f"## {prefix}{md_escape(clean_inline(title)[:100])}")
         if created:
             lines.append(f"时间：{md_escape(_format_time(created))}")
         if content:
@@ -291,33 +312,16 @@ def render_announcements(data: Any) -> str:
     return "\n".join(lines).rstrip()
 
 
-def announcement_key(item: dict[str, Any]) -> str:
-    for key in ("id", "announcement_id", "uuid", "slug"):
-        value = item.get(key)
-        if value is not None and str(value).strip():
-            return f"{key}:{str(value).strip()}"[:255]
-    title = clean_inline(first(item, "title", "name", default=""))
-    created = clean_inline(first(item, "published_at", "created_at", "updated_at", default=""))
-    return f"fallback:{created}|{title}"[:255]
-
-
-def select_new_announcements(data: Any, cursor: str) -> tuple[list[dict[str, Any]], str]:
+def select_new_announcements(data: Any, cursor: str, seen: set[int] | None = None) -> tuple[list[dict[str, Any]], str]:
+    """Migrate the old high-water mark once. Later, lower IDs may go live on schedule."""
     items = list_items(data)
-    if not items:
-        return [], str(cursor or "")
-    latest_key = announcement_key(items[0])
-    normalized_cursor = str(cursor or "").strip()
-    if not normalized_cursor or normalized_cursor == latest_key:
-        return [], latest_key
-
-    new_items: list[dict[str, Any]] = []
-    for item in items:
-        if announcement_key(item) == normalized_cursor:
-            return new_items, latest_key
-        new_items.append(item)
-
-    # 游标已经不在当前接口页时，只推送最新一条，避免补发多条旧公告。
-    return new_items[:1], latest_key
+    last = int(cursor[3:]) if re.fullmatch(r"id:\d+", cursor or "") else 0
+    high = max([last, *(item["id"] for item in items)])
+    if seen is None:
+        new = [item for item in items if last and item["id"] > last]
+    else:
+        new = [item for item in items if item["id"] not in seen]
+    return new, f"id:{high}"
 
 
 def render_group_rates(sender_name: str, data: Any) -> str:
@@ -403,6 +407,9 @@ def render_lottery(sender_name: str, data: dict[str, Any]) -> str:
         lines.append(f"获得站内余额：**+${reward_balance:.2f}**")
         if data.get("balance_delivered"):
             lines.append("发放状态：**已自动到账**")
+        elif data.get("status") == "review":
+            lines.append("发放状态：**待核对，请联系管理员核对网站流水**")
+            lines.append(f"领取编号：**#{as_int(data.get('record_id'))}**")
         else:
             lines.append("发放状态：**自动发放失败，已进入控制台重试队列**")
             lines.append(f"领取编号：**#{as_int(data.get('record_id'))}**")
@@ -429,6 +436,7 @@ def render_prize_pool(data: Any, cost_points: int, daily_limit: int) -> str:
         item
         for item in items
         if bool(item.get("enabled", True)) and as_int(item.get("weight")) > 0
+        and (item.get("stock") is None or as_int(item["stock"]) > 0)
     ]
     total_weight = sum(as_int(item.get("weight")) for item in enabled)
     lines = [

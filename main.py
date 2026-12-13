@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import secrets
 import time
@@ -19,6 +20,7 @@ from .fapi_client import FApiClient, FApiError
 from .renderers import (
     md_escape,
     money,
+    public_announcements,
     render_account,
     render_announcements,
     render_balance,
@@ -119,6 +121,7 @@ class FApiGroupPlugin(Star):
         self._spam_notice_at: dict[tuple[str, str], float] = {}
         self._group_touch_at: dict[str, float] = {}
         self._auto_push_tasks: list[asyncio.Task[Any]] = []
+        self._announcement_lock = asyncio.Lock()
         self.client = FApiClient(
             base_url=str(config.get("api_base_url", "https://www.f-api.site")),
             qq_bot_token=str(config.get("qq_bot_token", "")),
@@ -307,7 +310,8 @@ class FApiGroupPlugin(Star):
         chain = MessageChain().message(text)
         if hasattr(chain, "use_markdown_"):
             chain.use_markdown_ = self.enable_markdown
-        await self.context.send_message(unified_msg_origin, chain)
+        if await self.context.send_message(unified_msg_origin, chain) is False:
+            raise RuntimeError("群消息发送失败")
 
     async def _push_availability_once(self) -> dict[str, int]:
         targets = await self.storage.list_push_targets("availability")
@@ -338,10 +342,15 @@ class FApiGroupPlugin(Star):
         return {"sent": sent, "total": len(targets), "failed": failed}
 
     async def _push_announcements_once(self) -> dict[str, int]:
+        # Both the dashboard and timer must read fresh state *after* acquiring the lock.
+        async with self._announcement_lock:
+            return await self._check_announcements()
+
+    async def _check_announcements(self) -> dict[str, int]:
         targets = await self.storage.list_push_targets("announcement")
         if not targets:
             return {"sent": 0, "total": 0, "initialized": 0, "failed": 0}
-        data = await self.client.get_announcements()
+        data = public_announcements(await self.client.get_active_announcements())
         sent = 0
         initialized = 0
         failed = 0
@@ -349,17 +358,23 @@ class FApiGroupPlugin(Star):
             group_id = str(target.get("group_id") or "")
             origin = str(target.get("unified_msg_origin") or "")
             cursor = str(target.get("last_announcement_key") or "")
-            new_items, latest_key = select_new_announcements(data, cursor)
-            if not latest_key or latest_key == cursor:
-                continue
-            if not new_items:
-                await self.storage.set_announcement_cursor(group_id, latest_key)
-                initialized += 1
-                continue
             try:
-                text = render_announcements(new_items)
-                await self._send_group_push(origin, text)
-                await self.storage.set_announcement_cursor(group_id, latest_key)
+                raw = target.get("announcement_seen")
+                seen = set(json.loads(raw)) if raw is not None else None
+                new_items, latest_key = select_new_announcements(data, cursor, seen)
+                if seen is None:
+                    seen = {item["id"] for item in data} - {item["id"] for item in new_items}
+                    if not new_items:
+                        # Even an empty initial list is a valid baseline.
+                        await self.storage.set_announcement_cursor(group_id, latest_key, seen)
+                        initialized += 1
+                if not new_items:
+                    continue
+                for offset in range(0, len(new_items), 5):
+                    batch = new_items[offset:offset + 5]
+                    await self._send_group_push(origin, render_announcements(batch, push=True))
+                    seen.update(item["id"] for item in batch)
+                    await self.storage.set_announcement_cursor(group_id, latest_key, seen)
                 await self.storage.mark_group_push_result(group_id, "announcement")
                 sent += 1
             except Exception as exc:
@@ -513,7 +528,8 @@ class FApiGroupPlugin(Star):
         stale_keys = [
             key
             for key, events in self._spam_events.items()
-            if not events or events[-1] < stale_before
+            if self._spam_blocked_until.get(key, 0.0) <= now
+            and (not events or events[-1] < stale_before)
         ]
         for key in stale_keys:
             self._spam_events.pop(key, None)
@@ -734,7 +750,7 @@ class FApiGroupPlugin(Star):
     async def _announcements_result(self, event: AstrMessageEvent):
         try:
             self.storage.ensure_ready()
-            text = render_announcements(await self.client.get_announcements())
+            text = render_announcements(public_announcements(await self.client.get_active_announcements()))
             await self._log_action(event, "announcements", True)
         except (FApiError, DatabaseError) as exc:
             await self._log_action(event, "announcements", False, getattr(exc, "reason", type(exc).__name__))
@@ -831,7 +847,29 @@ class FApiGroupPlugin(Star):
             ]
         return self._result(event, text, rows)
 
+    async def _live_reward_user(self, openid: str) -> int:
+        try:
+            user = await self.client.get_bound_user(openid)
+        except FApiError as exc:
+            if exc.reason == "QQ_NOT_BOUND":
+                return 0
+            raise
+        uid = user.get("user_id")
+        if type(uid) is not int or uid <= 0 or str(user.get("qq", openid)) != openid:
+            raise FApiError("网站绑定信息异常，请稍后重试", "INVALID_BINDING")
+        return uid
+
+    async def _reward_pool(self, event: AstrMessageEvent) -> tuple[list[dict[str, Any]], int]:
+        prizes = await self.storage.list_lottery_prizes(enabled_only=True)
+        if not any(p["prize_type"] == "balance" for p in prizes):
+            return prizes, 0
+        if not self.client.has_admin_api:
+            raise FApiError("余额奖池暂未配置发放接口", "ADMIN_API_NOT_CONFIGURED")
+        return prizes, await self._live_reward_user(self._sender_id(event))
+
     async def deliver_balance_prize(self, record_id: int) -> dict[str, Any]:
+        if record_id <= 0:
+            return {"ok": False, "message": "抽奖记录 ID 无效"}
         record = await self.storage.get_lottery_record(record_id)
         if not record:
             return {"ok": False, "reason": "not_found", "message": "抽奖记录不存在"}
@@ -839,45 +877,45 @@ class FApiGroupPlugin(Star):
             return {"ok": False, "reason": "not_balance", "message": "该记录不是站内余额奖项"}
         if str(record.get("status") or "") == "completed":
             return {"ok": True, "record": record, "already_delivered": True}
+        if not await self.storage.claim_balance_delivery(record_id):
+            return {"ok": False, "review": True, "message": "发放中或记录状态已变化，请刷新后核对"}
         user_id = int(record.get("fapi_user_id") or 0)
         amount = float(record.get("prize_value") or 0)
         if user_id <= 0 or amount <= 0:
             message = "抽奖记录缺少网站用户 ID 或余额金额"
             await self.storage.mark_lottery_delivery_failed(record_id, message)
             return {"ok": False, "reason": "invalid_record", "message": message}
+        submitting = False
         try:
-            user = await self.client.add_user_balance(
+            if await self._live_reward_user(record["openid"]) != user_id:
+                raise FApiError("当前账号与中奖时的绑定不一致，已暂停发放", "BINDING_CHANGED")
+            submitting = True
+            await self.client.add_user_balance(
                 user_id,
                 amount,
                 lottery_record_id=record_id,
                 notes=f"AstrBot 积分抽奖 #{record_id}：{record.get('prize_name') or '站内余额'}",
             )
         except FApiError as exc:
-            await self.storage.mark_lottery_delivery_failed(record_id, str(exc))
+            review = submitting and exc.status not in (400, 401, 403, 404, 422, 429)
+            await self.storage.mark_lottery_delivery_failed(record_id, str(exc), review=review)
             return {
                 "ok": False,
+                "review": review,
                 "reason": exc.reason or "FAPI_ERROR",
                 "message": str(exc),
                 "status": exc.status,
             }
-        await self.storage.mark_lottery_delivered(record_id)
-        return {"ok": True, "record": record, "user": user, "amount": amount}
+        if not await self.storage.mark_lottery_delivered(record_id):
+            return {"ok": False, "review": True, "message": "发放记录发生变化，请核对网站流水"}
+        return {"ok": True, "amount": amount}
 
     async def _lottery_result(self, event: AstrMessageEvent):
         if not self.enable_reward_system:
             return self._result(event, "# 🎰 积分抽奖\n\n签到积分功能当前已关闭。")
         day_key, _ = self._reward_dates()
         try:
-            fapi_user_id = 0
-            try:
-                bound_user = await self._bound_user(event)
-                fapi_user_id = int(bound_user.get("user_id") or 0)
-            except FApiError as exc:
-                if exc.reason != "QQ_NOT_BOUND":
-                    cached_user = await self.storage.get_user(self._sender_id(event))
-                    fapi_user_id = int((cached_user or {}).get("fapi_user_id") or 0)
-            except (KeyError, TypeError, ValueError):
-                fapi_user_id = 0
+            _, fapi_user_id = await self._reward_pool(event)
             data = await self.storage.draw_lottery(
                 self._sender_id(event),
                 self._group_id(event),
@@ -889,10 +927,15 @@ class FApiGroupPlugin(Star):
             if data.get("ok"):
                 prize = data.get("prize") if isinstance(data.get("prize"), dict) else {}
                 if str(prize.get("prize_type") or "") == "balance":
-                    delivery = await self.deliver_balance_prize(int(data.get("record_id") or 0))
+                    try:
+                        delivery = await self.deliver_balance_prize(int(data["record_id"]))
+                    except DatabaseError:
+                        delivery = {"ok": False, "review": True, "message": "发放状态待核对"}
                     data["balance_delivered"] = bool(delivery.get("ok"))
                     data["delivery_error"] = str(delivery.get("message") or "")
-                    data["status"] = "completed" if delivery.get("ok") else "failed"
+                    data["status"] = "completed" if delivery.get("ok") else (
+                        "review" if delivery.get("review") else "failed"
+                    )
                 text = render_lottery(self._sender_name(event), data)
                 await self._log_action(
                     event,
@@ -940,6 +983,9 @@ class FApiGroupPlugin(Star):
             else:
                 text = "# 🎰 积分抽奖\n\n奖池当前没有可抽取的奖项。"
                 await self._log_action(event, "lottery", False, "empty_pool")
+        except FApiError as exc:
+            await self._log_action(event, "lottery", False, exc.reason)
+            text = f"# 🎰 积分抽奖\n\n{self._friendly_error(exc)}\n本次未扣积分。"
         except DatabaseError as exc:
             await self._log_action(event, "lottery", False, type(exc).__name__)
             text = f"# 🎰 积分抽奖\n\n{self._friendly_error(exc)}"
@@ -959,12 +1005,15 @@ class FApiGroupPlugin(Star):
 
     async def _prize_pool_result(self, event: AstrMessageEvent):
         try:
-            prizes = await self.storage.list_lottery_prizes(enabled_only=True)
+            prizes, uid = await self._reward_pool(event)
+            eligible = [p for p in prizes if uid or p["prize_type"] != "balance"]
             text = render_prize_pool(
-                prizes, self.lottery_cost_points, self.lottery_daily_limit
+                eligible, self.lottery_cost_points, self.lottery_daily_limit
             )
+            if len(eligible) != len(prizes):
+                text += "\n\n绑定网站账号后可参与余额奖抽取。"
             await self._log_action(event, "prize_pool", True)
-        except DatabaseError as exc:
+        except (DatabaseError, FApiError) as exc:
             await self._log_action(event, "prize_pool", False, type(exc).__name__)
             text = f"# 🎁 积分奖池\n\n{self._friendly_error(exc)}"
         rows = []
