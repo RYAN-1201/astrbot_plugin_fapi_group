@@ -119,7 +119,7 @@ class FApiDashboardAPI:
             return json_response(
                 _jsonable(
                     {
-                        "version": "0.5.0",
+                        "version": "0.6.0",
                         "database_ready": self.plugin.storage.ready,
                         "admin_api_ready": self.plugin.client.has_admin_api,
                         "target_count": len(targets),
@@ -185,6 +185,11 @@ class FApiDashboardAPI:
             "enable_announcement_auto_push": self.plugin.enable_announcement_auto_push,
             "announcement_check_interval_minutes": self.plugin.announcement_check_interval_seconds // 60,
             "enable_markdown": self.plugin.enable_markdown,
+            "enable_anti_spam": self.plugin.enable_anti_spam,
+            "spam_window_seconds": self.plugin.spam_window_seconds,
+            "spam_max_actions": self.plugin.spam_max_actions,
+            "spam_block_seconds": self.plugin.spam_block_seconds,
+            "spam_notice_cooldown_seconds": self.plugin.spam_notice_cooldown_seconds,
             "admin_api_ready": self.plugin.client.has_admin_api,
         }
 
@@ -266,6 +271,11 @@ class FApiDashboardAPI:
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             return error_response("奖池数据格式错误", status_code=400)
+        if any(
+            isinstance(item, dict) and str(item.get("prize_type") or "") == "balance"
+            for item in items
+        ) and not self.plugin.client.has_admin_api:
+            return error_response("站内余额奖项需要先配置管理员 API Key", status_code=400)
         try:
             prizes = await self.plugin.storage.replace_lottery_prizes(items)
             return json_response({"ok": True, "items": _jsonable(prizes)})
@@ -281,6 +291,17 @@ class FApiDashboardAPI:
         if record_id <= 0:
             return error_response("抽奖记录 ID 无效", status_code=400)
         try:
+            record = await self.plugin.storage.get_lottery_record(record_id)
+            if not record:
+                return error_response("抽奖记录不存在", status_code=404)
+            if str(record.get("prize_type") or "") == "balance":
+                result = await self.plugin.deliver_balance_prize(record_id)
+                if not result.get("ok"):
+                    return error_response(
+                        str(result.get("message") or "站内余额发放失败"),
+                        status_code=503,
+                    )
+                return json_response({"ok": True, "delivery": _jsonable(result)})
             updated = await self.plugin.storage.mark_lottery_delivered(record_id)
             if not updated:
                 return error_response("记录不存在或已经发放", status_code=404)

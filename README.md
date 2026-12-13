@@ -13,6 +13,8 @@
 - 新公告自动检查，只有出现新公告时才推送，默认每 5 分钟检查一次
 - AstrBot 独立插件控制台，支持概览、分组状态、推送群、公告、日志和配置
 - 每日签到积分、连续签到加成、积分抽奖、奖池权重与库存管理
+- 抽奖支持站内余额奖项，中奖后通过 F-API 管理接口自动加到绑定账号，失败记录可在控制台幂等重试
+- 群用户防刷屏：文字指令和菜单按钮共用频率限制，默认 10 秒 5 次，触发后封锁 60 秒
 - QQ Markdown 菜单和交互按钮
 - 群菜单按钮可由群内成员共享点击，查询结果按实际点击者返回
 - 远程 MySQL 连接池和自动建表
@@ -46,13 +48,13 @@ AstrBot 4.30.4 及以上版本会在左侧扩展功能区显示“F-API 群助�
 - `mysql_database`：插件使用的数据库
 - `mysql_ssl`：云数据库要求 TLS 时开启
 
-启用用量、订阅、分组倍率和公告时，填写：
+启用用量、订阅、分组倍率、公告和站内余额奖项时，填写：
 
 - `admin_api_key`：F-API 管理员 API Key
 
-管理员 Key 仅由插件服务端用于只读接口。插件没有用户管理、余额修改、订单操作、上游操作或系统管理命令。
+管理员 Key 仅保存在插件服务端。除查询接口外，插件只在用户抽中站内余额奖项时调用余额增加接口，不提供群内手动改余额命令。
 
-插件账号需要对目标数据库拥有 `CREATE`、`SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限。启动时自动创建：
+插件账号需要对目标数据库拥有 `CREATE`、`ALTER`、`SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限。启动时自动创建：
 
 ```text
 astrbot_fapi_users
@@ -60,6 +62,10 @@ astrbot_fapi_preferences
 astrbot_fapi_pending_actions
 astrbot_fapi_action_logs
 astrbot_fapi_group_push_targets
+astrbot_fapi_points_accounts
+astrbot_fapi_point_transactions
+astrbot_fapi_lottery_prizes
+astrbot_fapi_lottery_records
 ```
 
 也可以提前执行 `schema.sql`。修改 `mysql_table_prefix` 时，插件会使用新的表名前缀自动建表。
@@ -73,7 +79,7 @@ CREATE DATABASE astrbot
 
 CREATE USER 'astrbot'@'%' IDENTIFIED BY '替换为强密码';
 
-GRANT CREATE, SELECT, INSERT, UPDATE, DELETE
+GRANT CREATE, ALTER, SELECT, INSERT, UPDATE, DELETE
     ON astrbot.* TO 'astrbot'@'%';
 
 FLUSH PRIVILEGES;
@@ -93,6 +99,11 @@ enable_availability_auto_push = true
 availability_push_interval_minutes = 60
 enable_announcement_auto_push = true
 announcement_check_interval_minutes = 5
+enable_anti_spam = true
+spam_window_seconds = 10
+spam_max_actions = 5
+spam_block_seconds = 60
+spam_notice_cooldown_seconds = 15
 ```
 
 自动推送目标群会在机器人收到群消息或按钮事件时登记。公告任务首次运行只保存当前最新公告作为基线；之后检测到更新才向群内发送，插件重载后仍通过 MySQL 游标防止重复推送。
@@ -148,6 +159,14 @@ GET /api/v1/admin/announcements
 GET /api/v1/marketplace/models?include_capacity=false
 ```
 
+站内余额奖项自动发放调用：
+
+```text
+POST /api/v1/admin/users/{user_id}/balance
+operation = add
+Idempotency-Key = astrbot-fapi-lottery-{抽奖记录ID}
+```
+
 ## MySQL 数据职责
 
 - `users`：保存 F-API 绑定结果的本地镜像和最后访问群。
@@ -155,6 +174,8 @@ GET /api/v1/marketplace/models?include_capacity=false
 - `pending_actions`：保存解绑确认会话，AstrBot 重载后仍然有效，过期自动清理。
 - `action_logs`：保存用户查询动作、成功状态和错误原因，默认保留 30 天。
 - `group_push_targets`：保存群会话地址和每个群最后一次公告游标，用于定时主动推送和公告去重。
+- `lottery_prizes`：保存积分、站内余额、实物和未中奖奖项；站内余额金额使用美元计价。
+- `lottery_records`：保存中奖、F-API 用户 ID、自动发放状态和失败原因；重试使用固定幂等键防止重复到账。
 
 F-API 仍然是绑定关系、余额、用量和订阅的主数据源。MySQL 镜像不会覆盖 F-API 数据。
 

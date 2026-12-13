@@ -263,6 +263,7 @@ class MySQLStorage:
                 name VARCHAR(100) NOT NULL,
                 prize_type VARCHAR(16) NOT NULL DEFAULT 'points',
                 points_amount INT UNSIGNED NOT NULL DEFAULT 0,
+                balance_amount DECIMAL(20, 8) NOT NULL DEFAULT 0,
                 description VARCHAR(255) NULL,
                 weight INT UNSIGNED NOT NULL DEFAULT 1,
                 stock INT NULL,
@@ -283,10 +284,12 @@ class MySQLStorage:
                 prize_id INT UNSIGNED NULL,
                 prize_name VARCHAR(100) NOT NULL,
                 prize_type VARCHAR(16) NOT NULL,
-                prize_value INT UNSIGNED NOT NULL DEFAULT 0,
+                prize_value DECIMAL(20, 8) NOT NULL DEFAULT 0,
+                fapi_user_id BIGINT NULL,
                 cost_points INT UNSIGNED NOT NULL DEFAULT 0,
                 balance_after BIGINT NOT NULL,
                 status VARCHAR(16) NOT NULL DEFAULT 'completed',
+                delivery_error VARCHAR(500) NULL,
                 created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
                 delivered_at DATETIME(6) NULL,
                 PRIMARY KEY (id),
@@ -299,6 +302,7 @@ class MySQLStorage:
         for statement in statements:
             await self._execute(statement)
         await self._migrate_group_push_targets()
+        await self._migrate_lottery_tables()
         await self._seed_lottery_prizes()
 
     async def _seed_lottery_prizes(self) -> None:
@@ -308,18 +312,19 @@ class MySQLStorage:
         if row and int(row.get("total") or 0) > 0:
             return
         defaults = [
-            ("谢谢参与", "none", 0, "本次没有获得额外积分", 45, None, 1, 10),
-            ("5 积分", "points", 5, "立即增加 5 积分", 30, None, 1, 20),
-            ("10 积分", "points", 10, "立即增加 10 积分", 18, None, 1, 30),
-            ("30 积分", "points", 30, "立即增加 30 积分", 6, None, 1, 40),
-            ("100 积分", "points", 100, "立即增加 100 积分", 1, None, 1, 50),
+            ("谢谢参与", "none", 0, Decimal("0"), "本次没有获得额外积分", 45, None, 1, 10),
+            ("5 积分", "points", 5, Decimal("0"), "立即增加 5 积分", 30, None, 1, 20),
+            ("10 积分", "points", 10, Decimal("0"), "立即增加 10 积分", 18, None, 1, 30),
+            ("30 积分", "points", 30, Decimal("0"), "立即增加 30 积分", 6, None, 1, 40),
+            ("100 积分", "points", 100, Decimal("0"), "立即增加 100 积分", 1, None, 1, 50),
         ]
         for item in defaults:
             await self._execute(
                 f"""
                 INSERT INTO {self.table('lottery_prizes')}
-                    (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    (name, prize_type, points_amount, balance_amount, description,
+                     weight, stock, enabled, sort_order)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 item,
             )
@@ -347,6 +352,51 @@ class MySQLStorage:
                 await self._execute(
                     f"ALTER TABLE {self.table('group_push_targets')} ADD COLUMN `{column}` {definition}"
                 )
+
+    async def _migrate_lottery_tables(self) -> None:
+        table_columns = {
+            "lottery_prizes": {
+                "balance_amount": "DECIMAL(20, 8) NOT NULL DEFAULT 0 AFTER `points_amount`",
+            },
+            "lottery_records": {
+                "fapi_user_id": "BIGINT NULL AFTER `prize_value`",
+                "delivery_error": "VARCHAR(500) NULL AFTER `status`",
+            },
+        }
+        for suffix, columns in table_columns.items():
+            table_name = f"{self.table_prefix}_{suffix}"
+            for column, definition in columns.items():
+                row = await self._fetchone(
+                    """
+                    SELECT 1 AS found
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s
+                    LIMIT 1
+                    """,
+                    (self.database, table_name, column),
+                )
+                if row is None:
+                    await self._execute(
+                        f"ALTER TABLE {self.table(suffix)} ADD COLUMN `{column}` {definition}"
+                    )
+        prize_value_column = await self._fetchone(
+            """
+            SELECT DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = 'prize_value'
+            LIMIT 1
+            """,
+            (self.database, f"{self.table_prefix}_lottery_records"),
+        )
+        if (
+            not prize_value_column
+            or str(prize_value_column.get("DATA_TYPE") or "").lower() != "decimal"
+            or int(prize_value_column.get("NUMERIC_PRECISION") or 0) != 20
+            or int(prize_value_column.get("NUMERIC_SCALE") or 0) != 8
+        ):
+            await self._execute(
+                f"ALTER TABLE {self.table('lottery_records')} MODIFY COLUMN `prize_value` DECIMAL(20, 8) NOT NULL DEFAULT 0"
+            )
 
     async def health_check(self) -> bool:
         row = await self._fetchone("SELECT 1 AS ok")
@@ -389,6 +439,18 @@ class MySQLStorage:
 
     async def delete_user(self, openid: str) -> None:
         await self._execute(f"DELETE FROM {self.table('users')} WHERE openid = %s", (openid,))
+
+    async def get_user(self, openid: str) -> dict[str, Any] | None:
+        return await self._fetchone(
+            f"""
+            SELECT openid, fapi_user_id, username, status, balance, bound_at,
+                   last_group_id, last_seen_at, created_at, updated_at
+            FROM {self.table('users')}
+            WHERE openid = %s
+            LIMIT 1
+            """,
+            (str(openid or "")[:64],),
+        )
 
     async def get_preferences(
         self,
@@ -765,7 +827,7 @@ class MySQLStorage:
         where = "WHERE enabled = 1 AND weight > 0 AND (stock IS NULL OR stock > 0)" if enabled_only else ""
         return await self._fetchall(
             f"""
-            SELECT id, name, prize_type, points_amount, description, weight,
+            SELECT id, name, prize_type, points_amount, balance_amount, description, weight,
                    stock, enabled, sort_order, created_at, updated_at
             FROM {self.table('lottery_prizes')}
             {where}
@@ -782,10 +844,14 @@ class MySQLStorage:
             if not name:
                 continue
             prize_type = str(item.get("prize_type") or "points").strip().lower()
-            if prize_type not in {"points", "item", "none"}:
+            if prize_type not in {"points", "balance", "item", "none"}:
                 prize_type = "points"
             try:
                 points_amount = max(0, min(int(item.get("points_amount") or 0), 1000000))
+                balance_amount = max(
+                    Decimal("0"),
+                    min(_decimal(item.get("balance_amount")), Decimal("100000")),
+                ).quantize(Decimal("0.01"))
                 weight = max(0, min(int(item.get("weight") or 0), 1000000))
                 stock_value = item.get("stock")
                 stock_text = "" if stock_value is None else str(stock_value).strip()
@@ -798,16 +864,30 @@ class MySQLStorage:
                     -100000,
                     min(int(item.get("sort_order", (index + 1) * 10)), 100000),
                 )
-            except (TypeError, ValueError) as exc:
-                raise DatabaseError(f"奖项“{name}”的积分、权重或库存格式错误") from exc
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                raise DatabaseError(f"奖项“{name}”的积分、余额、权重或库存格式错误") from exc
             if prize_type != "points":
                 points_amount = 0
+            if prize_type != "balance":
+                balance_amount = Decimal("0")
+            if prize_type == "balance" and balance_amount <= 0:
+                raise DatabaseError(f"奖项“{name}”的站内余额必须大于 0")
             enabled = 1 if bool(item.get("enabled", True)) else 0
             description = str(item.get("description") or "").strip()[:255] or None
             normalized.append(
-                (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
+                (
+                    name,
+                    prize_type,
+                    points_amount,
+                    balance_amount,
+                    description,
+                    weight,
+                    stock,
+                    enabled,
+                    sort_order,
+                )
             )
-        if not normalized or not any(row[6] and row[4] > 0 for row in normalized):
+        if not normalized or not any(row[7] and row[5] > 0 for row in normalized):
             raise DatabaseError("奖池至少需要一个已启用且权重大于 0 的奖项")
         self.ensure_ready()
         assert self.pool is not None
@@ -820,8 +900,9 @@ class MySQLStorage:
                         await cursor.executemany(
                             f"""
                             INSERT INTO {self.table('lottery_prizes')}
-                                (name, prize_type, points_amount, description, weight, stock, enabled, sort_order)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                (name, prize_type, points_amount, balance_amount, description,
+                                 weight, stock, enabled, sort_order)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                             """,
                             normalized,
                         )
@@ -843,6 +924,7 @@ class MySQLStorage:
         day_key: str,
         cost_points: int,
         daily_limit: int,
+        fapi_user_id: int = 0,
     ) -> dict[str, Any]:
         self.ensure_ready()
         assert self.pool is not None
@@ -850,6 +932,7 @@ class MySQLStorage:
         group_id = str(group_id or "")[:191]
         cost_points = max(0, int(cost_points))
         daily_limit = max(1, int(daily_limit))
+        fapi_user_id = max(0, int(fapi_user_id or 0))
         try:
             async with self.pool.acquire() as connection:
                 await connection.begin()
@@ -902,17 +985,37 @@ class MySQLStorage:
                             }
                         await cursor.execute(
                             f"""
-                            SELECT id, name, prize_type, points_amount, description,
-                                   weight, stock
+                            SELECT id, name, prize_type, points_amount, balance_amount,
+                                   description, weight, stock
                             FROM {self.table('lottery_prizes')}
                             WHERE enabled = 1 AND weight > 0 AND (stock IS NULL OR stock > 0)
+                              AND (prize_type <> 'balance' OR %s > 0)
                             ORDER BY sort_order ASC, id ASC
                             FOR UPDATE
-                            """
+                            """,
+                            (fapi_user_id,),
                         )
                         prizes = [dict(row) for row in await cursor.fetchall()]
                         total_weight = sum(int(item.get("weight") or 0) for item in prizes)
                         if total_weight <= 0:
+                            if fapi_user_id <= 0:
+                                await cursor.execute(
+                                    f"""
+                                    SELECT COUNT(*) AS total
+                                    FROM {self.table('lottery_prizes')}
+                                    WHERE enabled = 1 AND weight > 0
+                                      AND (stock IS NULL OR stock > 0)
+                                      AND prize_type = 'balance'
+                                    """
+                                )
+                                balance_total = int((await cursor.fetchone() or {}).get("total") or 0)
+                                if balance_total > 0:
+                                    await connection.commit()
+                                    return {
+                                        "ok": False,
+                                        "reason": "binding_required",
+                                        "points": current_points,
+                                    }
                             await connection.commit()
                             return {"ok": False, "reason": "empty_pool", "points": current_points}
                         roll = secrets.randbelow(total_weight) + 1
@@ -925,6 +1028,11 @@ class MySQLStorage:
                                 break
                         prize_type = str(selected.get("prize_type") or "none")
                         reward_points = int(selected.get("points_amount") or 0) if prize_type == "points" else 0
+                        reward_balance = (
+                            _decimal(selected.get("balance_amount"))
+                            if prize_type == "balance"
+                            else Decimal("0")
+                        )
                         balance_after = current_points - cost_points + reward_points
                         await cursor.execute(
                             f"""
@@ -946,13 +1054,14 @@ class MySQLStorage:
                                 """,
                                 (selected["id"],),
                             )
-                        status = "pending" if prize_type == "item" else "completed"
+                        status = "pending" if prize_type in {"item", "balance"} else "completed"
+                        prize_value = reward_balance if prize_type == "balance" else Decimal(reward_points)
                         await cursor.execute(
                             f"""
                             INSERT INTO {self.table('lottery_records')}
                                 (openid, group_id, draw_date, prize_id, prize_name, prize_type,
-                                 prize_value, cost_points, balance_after, status)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                 prize_value, fapi_user_id, cost_points, balance_after, status)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             """,
                             (
                                 openid,
@@ -961,7 +1070,8 @@ class MySQLStorage:
                                 selected.get("id"),
                                 str(selected.get("name") or "奖品")[:100],
                                 prize_type,
-                                reward_points,
+                                prize_value,
+                                fapi_user_id or None,
                                 cost_points,
                                 balance_after,
                                 status,
@@ -988,6 +1098,8 @@ class MySQLStorage:
                         "record_id": record_id,
                         "prize": selected,
                         "reward_points": reward_points,
+                        "reward_balance": float(reward_balance),
+                        "fapi_user_id": fapi_user_id,
                         "cost_points": cost_points,
                         "points": balance_after,
                         "draw_count": draw_count + 1,
@@ -1018,7 +1130,7 @@ class MySQLStorage:
         draws = await self._fetchone(
             f"""
             SELECT COUNT(*) AS draws_today,
-                   COALESCE(SUM(prize_type = 'item' AND status = 'pending'), 0) AS pending_items
+                   COALESCE(SUM(status IN ('pending', 'failed')), 0) AS pending_items
             FROM {self.table('lottery_records')}
             WHERE draw_date = %s
             """,
@@ -1031,21 +1143,46 @@ class MySQLStorage:
         return await self._fetchall(
             f"""
             SELECT id, openid, group_id, draw_date, prize_name, prize_type,
-                   prize_value, cost_points, balance_after, status, created_at, delivered_at
+                   prize_value, fapi_user_id, cost_points, balance_after, status,
+                   delivery_error, created_at, delivered_at
             FROM {self.table('lottery_records')}
             ORDER BY id DESC
             LIMIT {limit}
             """
         )
 
+    async def get_lottery_record(self, record_id: int) -> dict[str, Any] | None:
+        return await self._fetchone(
+            f"""
+            SELECT id, openid, group_id, draw_date, prize_name, prize_type,
+                   prize_value, fapi_user_id, cost_points, balance_after, status,
+                   delivery_error, created_at, delivered_at
+            FROM {self.table('lottery_records')}
+            WHERE id = %s
+            LIMIT 1
+            """,
+            (max(1, int(record_id)),),
+        )
+
     async def mark_lottery_delivered(self, record_id: int) -> bool:
         affected = await self._execute(
             f"""
             UPDATE {self.table('lottery_records')}
-            SET status = 'completed', delivered_at = UTC_TIMESTAMP(6)
-            WHERE id = %s AND status = 'pending'
+            SET status = 'completed', delivery_error = NULL, delivered_at = UTC_TIMESTAMP(6)
+            WHERE id = %s AND status IN ('pending', 'failed')
             """,
             (max(1, int(record_id)),),
+        )
+        return affected > 0
+
+    async def mark_lottery_delivery_failed(self, record_id: int, error: str) -> bool:
+        affected = await self._execute(
+            f"""
+            UPDATE {self.table('lottery_records')}
+            SET status = 'failed', delivery_error = %s
+            WHERE id = %s AND status IN ('pending', 'failed')
+            """,
+            (str(error or "发放失败")[:500], max(1, int(record_id))),
         )
         return affected > 0
 

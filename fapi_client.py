@@ -20,7 +20,7 @@ class FApiError(Exception):
 
 
 class FApiClient:
-    """F-API 的 QQ 绑定接口和只读管理员接口客户端。"""
+    """F-API 的 QQ 绑定、管理员查询和抽奖余额发放客户端。"""
 
     def __init__(
         self,
@@ -62,6 +62,7 @@ class FApiClient:
         public: bool = False,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        idempotency_key: str = "",
     ) -> Any:
         if public:
             headers = {"Accept-Language": "zh-CN"}
@@ -83,9 +84,12 @@ class FApiClient:
             }
             prefix = "/api/v1/qq-bot"
 
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
         session = await self._get_session()
         url = f"{self.base_url}{prefix}{path}"
-        attempts = 3 if method.upper() == "GET" else 1
+        attempts = 3 if method.upper() == "GET" or idempotency_key else 1
         retry_statuses = {429, 500, 502, 503, 504}
         for attempt in range(attempts):
             try:
@@ -163,6 +167,27 @@ class FApiClient:
             admin=True,
             params={"page": 1, "page_size": 20},
         )
+
+    async def add_user_balance(
+        self,
+        user_id: int,
+        amount: float,
+        *,
+        lottery_record_id: int,
+        notes: str,
+    ) -> dict[str, Any]:
+        data = await self._request(
+            "POST",
+            f"/users/{int(user_id)}/balance",
+            admin=True,
+            json={
+                "balance": float(amount),
+                "operation": "add",
+                "notes": str(notes or "")[:500],
+            },
+            idempotency_key=f"astrbot-fapi-lottery-{int(lottery_record_id)}",
+        )
+        return data if isinstance(data, dict) else {}
 
     async def get_announcements(self) -> Any:
         return await self._request(

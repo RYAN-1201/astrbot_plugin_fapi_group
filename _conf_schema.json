@@ -78,10 +78,10 @@
     "hint": "后台 系统设置 → QQ机器人 中生成的 qqb_ 开头令牌"
   },
   "admin_api_key": {
-    "description": "管理员 API Key（仅用于用户只读查询）",
+    "description": "管理员 API Key（查询与抽奖余额发放）",
     "type": "string",
     "default": "",
-    "hint": "用于查询当前绑定用户的用量、订阅、公告和分组倍率；分组可用性读取模型广场公开探测结果"
+    "hint": "用于查询当前绑定用户的用量、订阅、公告、分组倍率，并在用户抽中站内余额时自动发放"
   },
   "request_timeout": {
     "description": "接口超时时间（秒）",
@@ -107,6 +107,31 @@
     "description": "同一用户同一按钮防连点时间（秒）",
     "type": "float",
     "default": 2.0
+  },
+  "enable_anti_spam": {
+    "description": "启用用户防刷屏",
+    "type": "bool",
+    "default": true
+  },
+  "spam_window_seconds": {
+    "description": "刷屏统计窗口（秒）",
+    "type": "float",
+    "default": 10
+  },
+  "spam_max_actions": {
+    "description": "窗口内最大操作次数",
+    "type": "int",
+    "default": 5
+  },
+  "spam_block_seconds": {
+    "description": "触发后封锁时间（秒）",
+    "type": "float",
+    "default": 60
+  },
+  "spam_notice_cooldown_seconds": {
+    "description": "限流提示间隔（秒）",
+    "type": "float",
+    "default": 15
   },
   "enable_reward_system": {
     "description": "启用签到积分与抽奖",

@@ -398,10 +398,18 @@ def render_lottery(sender_name: str, data: dict[str, Any]) -> str:
     reward_points = as_int(data.get("reward_points"))
     if prize_type == "points" and reward_points > 0:
         lines.append(f"获得积分：**+{reward_points}**")
+    elif prize_type == "balance":
+        reward_balance = as_float(data.get("reward_balance") or prize.get("balance_amount"))
+        lines.append(f"获得站内余额：**+${reward_balance:.2f}**")
+        if data.get("balance_delivered"):
+            lines.append("发放状态：**已自动到账**")
+        else:
+            lines.append("发放状态：**自动发放失败，已进入控制台重试队列**")
+            lines.append(f"领取编号：**#{as_int(data.get('record_id'))}**")
     elif prize_type == "item":
         lines.append("领取状态：**等待管理员发放**")
         lines.append(f"领取编号：**#{as_int(data.get('record_id'))}**")
-    else:
+    elif prize_type == "none":
         lines.append("本次没有获得额外积分。")
     lines.extend(
         [

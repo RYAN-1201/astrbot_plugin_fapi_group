@@ -224,6 +224,46 @@ class RendererTests(unittest.TestCase):
         self.assertIn("75.00%", pool)
         self.assertIn("25.00%", pool)
 
+    def test_balance_lottery_delivery_status(self):
+        delivered = render_lottery(
+            "用户",
+            {
+                "record_id": 18,
+                "prize": {
+                    "name": "1 美元余额",
+                    "prize_type": "balance",
+                    "balance_amount": 1,
+                },
+                "reward_balance": 1,
+                "balance_delivered": True,
+                "cost_points": 10,
+                "points": 20,
+                "draw_count": 1,
+                "daily_limit": 10,
+            },
+        )
+        self.assertIn("获得站内余额：**+$1.00**", delivered)
+        self.assertIn("已自动到账", delivered)
+        failed = render_lottery(
+            "用户",
+            {
+                "record_id": 19,
+                "prize": {
+                    "name": "2 美元余额",
+                    "prize_type": "balance",
+                    "balance_amount": 2,
+                },
+                "reward_balance": 2,
+                "balance_delivered": False,
+                "cost_points": 10,
+                "points": 10,
+                "draw_count": 2,
+                "daily_limit": 10,
+            },
+        )
+        self.assertIn("控制台重试队列", failed)
+        self.assertIn("#19", failed)
+
 
 class DatabaseTests(unittest.TestCase):
     def test_table_prefix(self):

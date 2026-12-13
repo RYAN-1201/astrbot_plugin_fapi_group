@@ -4,6 +4,7 @@ import asyncio
 import re
 import secrets
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -76,6 +77,13 @@ class FApiGroupPlugin(Star):
         self.low_balance_threshold = float(config.get("low_balance_threshold", 3.0))
         self.confirm_seconds = int(config.get("unbind_confirm_seconds", 60))
         self.button_cooldown_seconds = max(float(config.get("button_cooldown_seconds", 2.0)), 0.0)
+        self.enable_anti_spam = bool(config.get("enable_anti_spam", True))
+        self.spam_window_seconds = max(1.0, min(float(config.get("spam_window_seconds", 10)), 300.0))
+        self.spam_max_actions = max(1, min(int(config.get("spam_max_actions", 5)), 100))
+        self.spam_block_seconds = max(1.0, min(float(config.get("spam_block_seconds", 60)), 3600.0))
+        self.spam_notice_cooldown_seconds = max(
+            1.0, min(float(config.get("spam_notice_cooldown_seconds", 15)), 600.0)
+        )
         self.help_text = str(config.get("help_text", "")).strip()
         self.enable_availability_auto_push = bool(config.get("enable_availability_auto_push", True))
         self.availability_push_interval_seconds = max(
@@ -106,6 +114,9 @@ class FApiGroupPlugin(Star):
             self.reward_timezone_name = "Asia/Shanghai"
             self.reward_timezone = _resolve_reward_timezone(self.reward_timezone_name)
         self._button_clicks: dict[tuple[str, str, str], float] = {}
+        self._spam_events: dict[tuple[str, str], deque[float]] = {}
+        self._spam_blocked_until: dict[tuple[str, str], float] = {}
+        self._spam_notice_at: dict[tuple[str, str], float] = {}
         self._group_touch_at: dict[str, float] = {}
         self._auto_push_tasks: list[asyncio.Task[Any]] = []
         self.client = FApiClient(
@@ -177,6 +188,28 @@ class FApiGroupPlugin(Star):
             "availability_push_interval_minutes": availability_minutes,
             "enable_announcement_auto_push": announcement_enabled,
             "announcement_check_interval_minutes": announcement_minutes,
+            "enable_anti_spam": bool(payload.get("enable_anti_spam", self.enable_anti_spam)),
+            "spam_window_seconds": max(
+                1.0, min(float(payload.get("spam_window_seconds", self.spam_window_seconds)), 300.0)
+            ),
+            "spam_max_actions": max(
+                1, min(int(payload.get("spam_max_actions", self.spam_max_actions)), 100)
+            ),
+            "spam_block_seconds": max(
+                1.0, min(float(payload.get("spam_block_seconds", self.spam_block_seconds)), 3600.0)
+            ),
+            "spam_notice_cooldown_seconds": max(
+                1.0,
+                min(
+                    float(
+                        payload.get(
+                            "spam_notice_cooldown_seconds",
+                            self.spam_notice_cooldown_seconds,
+                        )
+                    ),
+                    600.0,
+                ),
+            ),
         }
         self.config.update(updates)
         save_async = getattr(self.config, "save_config_async", None)
@@ -191,6 +224,14 @@ class FApiGroupPlugin(Star):
         self.availability_push_interval_seconds = availability_minutes * 60
         self.enable_announcement_auto_push = announcement_enabled
         self.announcement_check_interval_seconds = announcement_minutes * 60
+        self.enable_anti_spam = bool(updates["enable_anti_spam"])
+        self.spam_window_seconds = float(updates["spam_window_seconds"])
+        self.spam_max_actions = int(updates["spam_max_actions"])
+        self.spam_block_seconds = float(updates["spam_block_seconds"])
+        self.spam_notice_cooldown_seconds = float(updates["spam_notice_cooldown_seconds"])
+        self._spam_events.clear()
+        self._spam_blocked_until.clear()
+        self._spam_notice_at.clear()
         await self._stop_auto_push_tasks()
         self._start_auto_push_tasks()
         return updates
@@ -418,6 +459,9 @@ class FApiGroupPlugin(Star):
 
     def _accept_button(self, event: AstrMessageEvent, action: str) -> bool:
         """拦截 QQ 客户端重复上报或用户连点同一按钮。"""
+        allowed, _, _ = self._consume_user_action(event)
+        if not allowed:
+            return False
         if self.button_cooldown_seconds <= 0:
             return True
         now = time.monotonic()
@@ -434,6 +478,69 @@ class FApiGroupPlugin(Star):
                 if clicked_at >= cutoff
             }
         return True
+
+    def _consume_user_action(self, event: AstrMessageEvent) -> tuple[bool, bool, int]:
+        if not self.enable_anti_spam:
+            return True, False, 0
+        now = time.monotonic()
+        key = (self._group_id(event), self._sender_id(event))
+        blocked_until = self._spam_blocked_until.get(key, 0.0)
+        if blocked_until > now:
+            wait_seconds = max(1, int(blocked_until - now + 0.999))
+            last_notice = self._spam_notice_at.get(key, 0.0)
+            notify = now - last_notice >= self.spam_notice_cooldown_seconds
+            if notify:
+                self._spam_notice_at[key] = now
+            return False, notify, wait_seconds
+        events = self._spam_events.setdefault(key, deque())
+        cutoff = now - self.spam_window_seconds
+        while events and events[0] < cutoff:
+            events.popleft()
+        events.append(now)
+        if len(events) > self.spam_max_actions:
+            events.clear()
+            self._spam_blocked_until[key] = now + self.spam_block_seconds
+            self._spam_notice_at[key] = now
+            self._cleanup_spam_state(now)
+            return False, True, max(1, int(self.spam_block_seconds + 0.999))
+        self._cleanup_spam_state(now)
+        return True, False, 0
+
+    def _cleanup_spam_state(self, now: float) -> None:
+        if len(self._spam_events) <= 3000:
+            return
+        stale_before = now - max(self.spam_window_seconds * 2, self.spam_block_seconds * 2)
+        stale_keys = [
+            key
+            for key, events in self._spam_events.items()
+            if not events or events[-1] < stale_before
+        ]
+        for key in stale_keys:
+            self._spam_events.pop(key, None)
+            self._spam_blocked_until.pop(key, None)
+            self._spam_notice_at.pop(key, None)
+
+    def _command_guard(self, event: AstrMessageEvent) -> tuple[bool, Any | None]:
+        allowed, notify, wait_seconds = self._consume_user_action(event)
+        if allowed:
+            return True, None
+        if not notify:
+            return False, None
+        return (
+            False,
+            self._result(
+                event,
+                "\n".join(
+                    [
+                        "# ⏳ 操作太频繁",
+                        "",
+                        user_label(self._sender_name(event)),
+                        "",
+                        f"请等待 **{wait_seconds} 秒** 后再使用机器人功能。",
+                    ]
+                ),
+            ),
+        )
 
     def _result(self, event: AstrMessageEvent, markdown: str, rows: list[Any] | None = None):
         chain: list[Any] = [Comp.Plain(markdown)]
@@ -724,21 +831,75 @@ class FApiGroupPlugin(Star):
             ]
         return self._result(event, text, rows)
 
+    async def deliver_balance_prize(self, record_id: int) -> dict[str, Any]:
+        record = await self.storage.get_lottery_record(record_id)
+        if not record:
+            return {"ok": False, "reason": "not_found", "message": "抽奖记录不存在"}
+        if str(record.get("prize_type") or "") != "balance":
+            return {"ok": False, "reason": "not_balance", "message": "该记录不是站内余额奖项"}
+        if str(record.get("status") or "") == "completed":
+            return {"ok": True, "record": record, "already_delivered": True}
+        user_id = int(record.get("fapi_user_id") or 0)
+        amount = float(record.get("prize_value") or 0)
+        if user_id <= 0 or amount <= 0:
+            message = "抽奖记录缺少网站用户 ID 或余额金额"
+            await self.storage.mark_lottery_delivery_failed(record_id, message)
+            return {"ok": False, "reason": "invalid_record", "message": message}
+        try:
+            user = await self.client.add_user_balance(
+                user_id,
+                amount,
+                lottery_record_id=record_id,
+                notes=f"AstrBot 积分抽奖 #{record_id}：{record.get('prize_name') or '站内余额'}",
+            )
+        except FApiError as exc:
+            await self.storage.mark_lottery_delivery_failed(record_id, str(exc))
+            return {
+                "ok": False,
+                "reason": exc.reason or "FAPI_ERROR",
+                "message": str(exc),
+                "status": exc.status,
+            }
+        await self.storage.mark_lottery_delivered(record_id)
+        return {"ok": True, "record": record, "user": user, "amount": amount}
+
     async def _lottery_result(self, event: AstrMessageEvent):
         if not self.enable_reward_system:
             return self._result(event, "# 🎰 积分抽奖\n\n签到积分功能当前已关闭。")
         day_key, _ = self._reward_dates()
         try:
+            fapi_user_id = 0
+            try:
+                bound_user = await self._bound_user(event)
+                fapi_user_id = int(bound_user.get("user_id") or 0)
+            except FApiError as exc:
+                if exc.reason != "QQ_NOT_BOUND":
+                    cached_user = await self.storage.get_user(self._sender_id(event))
+                    fapi_user_id = int((cached_user or {}).get("fapi_user_id") or 0)
+            except (KeyError, TypeError, ValueError):
+                fapi_user_id = 0
             data = await self.storage.draw_lottery(
                 self._sender_id(event),
                 self._group_id(event),
                 day_key,
                 self.lottery_cost_points,
                 self.lottery_daily_limit,
+                fapi_user_id,
             )
             if data.get("ok"):
+                prize = data.get("prize") if isinstance(data.get("prize"), dict) else {}
+                if str(prize.get("prize_type") or "") == "balance":
+                    delivery = await self.deliver_balance_prize(int(data.get("record_id") or 0))
+                    data["balance_delivered"] = bool(delivery.get("ok"))
+                    data["delivery_error"] = str(delivery.get("message") or "")
+                    data["status"] = "completed" if delivery.get("ok") else "failed"
                 text = render_lottery(self._sender_name(event), data)
-                await self._log_action(event, "lottery", True)
+                await self._log_action(
+                    event,
+                    "lottery",
+                    str(data.get("status") or "completed") == "completed",
+                    str(data.get("delivery_error") or ""),
+                )
             elif data.get("reason") == "insufficient_points":
                 text = "\n".join(
                     [
@@ -764,6 +925,18 @@ class FApiGroupPlugin(Star):
                     ]
                 )
                 await self._log_action(event, "lottery", False, "daily_limit")
+            elif data.get("reason") == "binding_required":
+                text = "\n".join(
+                    [
+                        "# 🎰 积分抽奖",
+                        "",
+                        user_label(self._sender_name(event)),
+                        "",
+                        "当前奖池为站内余额奖项，请先绑定网站账号。",
+                        "发送：`/绑定 绑定码`",
+                    ]
+                )
+                await self._log_action(event, "lottery", False, "binding_required")
             else:
                 text = "# 🎰 积分抽奖\n\n奖池当前没有可抽取的奖项。"
                 await self._log_action(event, "lottery", False, "empty_pool")
@@ -821,12 +994,22 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def menu(self, event: AstrMessageEvent):
         """显示 F-API 群用户菜单。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield self._result(event, self._menu_text(), self._menu_rows())
 
     @filter.command("绑定", alias={"bind"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def bind(self, event: AstrMessageEvent, code: str = ""):
         """绑定网站账号：/绑定 绑定码。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         normalized = re.sub(r"[\s-]+", "", code).upper()
         if not normalized:
             text = "\n".join(
@@ -874,72 +1057,132 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def account(self, event: AstrMessageEvent):
         """查询当前 QQ 的绑定状态。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._account_result(event)
 
     @filter.command("余额", alias={"balance"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def balance(self, event: AstrMessageEvent):
         """查询当前绑定账号余额。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._balance_result(event)
 
     @filter.command("用量", alias={"usage"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def usage(self, event: AstrMessageEvent):
         """查询当前绑定账号本月用量。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._usage_result(event)
 
     @filter.command("订阅", alias={"subscription"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def subscription(self, event: AstrMessageEvent):
         """查询当前绑定账号订阅。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._subscription_result(event)
 
     @filter.command("公告", alias={"announcement"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def announcements(self, event: AstrMessageEvent):
         """查看平台公告。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._announcements_result(event)
 
     @filter.command("价格", alias={"倍率", "分组倍率", "模型价格", "pricing"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def pricing(self, event: AstrMessageEvent):
         """查看模型价格。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._pricing_result(event)
 
     @filter.command("状态", alias={"渠道状态", "服务状态", "status"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def status(self, event: AstrMessageEvent):
         """查看模型广场的逐分组可用性探测结果。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._status_result(event)
 
     @filter.command("签到", alias={"每日签到", "checkin"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def checkin(self, event: AstrMessageEvent):
         """每日签到领取积分。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._checkin_result(event)
 
     @filter.command("积分", alias={"我的积分", "points"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def points(self, event: AstrMessageEvent):
         """查看签到积分。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._points_result(event)
 
     @filter.command("抽奖", alias={"积分抽奖", "lottery"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def lottery(self, event: AstrMessageEvent):
         """消耗积分进行抽奖。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._lottery_result(event)
 
     @filter.command("奖池", alias={"抽奖奖池", "prizes"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def prize_pool(self, event: AstrMessageEvent):
         """查看积分抽奖奖池。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._prize_pool_result(event)
 
     @filter.command("余额模式")
     @filter.event_message_type(GROUP_MESSAGE)
     async def balance_mode(self, event: AstrMessageEvent, mode: str = ""):
         """设置当前用户在当前群的余额显示方式：精确或状态。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         normalized = mode.strip().lower()
         mode_map = {"精确": "exact", "exact": "exact", "状态": "status", "status": "status"}
         if normalized not in mode_map:
@@ -964,6 +1207,11 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def balance_threshold(self, event: AstrMessageEvent, amount: float = -1):
         """设置当前用户在当前群的低余额提醒阈值。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         if amount < 0 or amount > 1000000:
             yield self._result(event, "# 💰 余额阈值设置\n\n使用：`/余额阈值 3`，金额范围为 0～1000000。")
             return
@@ -985,6 +1233,11 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def unbind(self, event: AstrMessageEvent):
         """发起解除账号绑定。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._start_unbind_result(event)
 
     async def _start_unbind_result(self, event: AstrMessageEvent):
@@ -1024,18 +1277,33 @@ class FApiGroupPlugin(Star):
     @filter.event_message_type(GROUP_MESSAGE)
     async def confirm_unbind_command(self, event: AstrMessageEvent):
         """确认解除账号绑定。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._confirm_unbind_result(event)
 
     @filter.command("取消解绑")
     @filter.event_message_type(GROUP_MESSAGE)
     async def cancel_unbind_command(self, event: AstrMessageEvent):
         """取消解除账号绑定。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         yield await self._cancel_unbind_result(event)
 
     @filter.command("帮助", alias={"help"})
     @filter.event_message_type(GROUP_MESSAGE)
     async def help_command(self, event: AstrMessageEvent):
         """显示 F-API 群助手使用帮助。"""
+        allowed, notice = self._command_guard(event)
+        if not allowed:
+            if notice is not None:
+                yield notice
+            return
         extra = f"\n\n{md_escape(self.help_text)}" if self.help_text else ""
         text = "\n".join(
             [

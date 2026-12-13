@@ -1,7 +1,7 @@
 name: astrbot_plugin_fapi_group
 display_name: F-API 群用户助手
-desc: 面向 QQ 群用户的 F-API 账号查询、签到积分、积分抽奖、公告推送与分组可用性插件。
-version: 0.5.0
+desc: 面向 QQ 群用户的 F-API 账号查询、签到积分、余额抽奖、防刷屏、公告推送与分组可用性插件。
+version: 0.6.0
 author: RYAN-1201
 repo: "https://github.com/RYAN-1201/astrbot_plugin_fapi_group"
 astrbot_version: ">=4.30.4"
@@ -9,5 +9,5 @@ views:
   - name: dashboard
     target: plugin_page
     title: F-API 群助手控制台
-    description: 管理签到积分、抽奖奖池、分组可用性、推送群、公告和定时任务。
+    description: 管理签到积分、余额奖池、防刷屏、分组可用性、推送群、公告和定时任务。
 
